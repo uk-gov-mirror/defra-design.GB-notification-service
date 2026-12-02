@@ -58,7 +58,7 @@
               <div class="app-consignment-details-page__summary" aria-labelledby="selected-commodities-heading">
                 <div class="app-consignment-details-page__summary-row app-consignment-details-page__summary-row--header">
                   <div class="app-consignment-details-page__summary-key">Commodity code</div>
-                  <div class="app-consignment-details-page__summary-value">Common name</div>
+                  <div class="app-consignment-details-page__summary-value">Commodity</div>
                   <div class="app-consignment-details-page__summary-species">Species</div>
                   <div class="app-consignment-details-page__summary-action"></div>
                 </div>
@@ -131,6 +131,22 @@
                       classes: "app-consignment-details-page__field"
                     },
                     errorMessage: numberOfPackagesError
+                  }) }}
+
+                  {% set germinalPackagesError = data.errors["germinalPackages-" + species.speciesId] if data.errors and data.errors["germinalPackages-" + species.speciesId] %}
+
+                  {{ govukInput({
+                    label: {
+                      text: "Number of packages"
+                    },
+                    id: "number-of-packages-" + species.speciesId,
+                    name: "germinalPackages[" + species.speciesId + "]",
+                    value: species.germinalPackages,
+                    classes: "govuk-input--width-10 app-consignment-details-page__input",
+                    formGroup: {
+                      classes: "app-consignment-details-page__field"
+                    },
+                    errorMessage: germinalPackagesError
                   }) }}
                 {% else %}
                   {% set numberOfAnimalsError = data.errors["numberOfAnimals-" + species.speciesId] if data.errors and data.errors["numberOfAnimals-" + species.speciesId] %}

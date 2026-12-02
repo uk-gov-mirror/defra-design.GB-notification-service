@@ -10,7 +10,9 @@ const countryLabels = countryOptions.labels
 const countryRegionPrefixes = require('./data/country-region-prefixes')
 const commodities = require('./data/commodities')
 const germinalProductCommodities = require('./data/commodities-germinal-products')
+const testing3LiveCommodities = require('./data/commodities-testing3')
 const { getIdentifiersForCommodityCode } = require('./data/commodity-identifiers')
+const { getTesting3Identification } = require('./data/commodity-identifiers-testing3')
 const certificationPurposeOptions = require('./data/certification-purposes')
 const importReasons = require('./data/import-reasons')
 const internalMarketPurposes = require('./data/internal-market-purposes')
@@ -23,6 +25,9 @@ const getActiveConsignmentAddressSections = consignmentAddressSections.getActive
 const getActiveConsignmentAddressSectionsForCommodityCodes = consignmentAddressSections.getActiveConsignmentAddressSectionsForCommodityCodes
 const consignmentAddresses = require('./data/consignment-addresses')
 const transporters = require('./data/transporters')
+const northernIrelandTransporters = require('./data/transporters-northern-ireland')
+const greatBritainTransporters = require('./data/transporters-great-britain')
+const transporterRedesignContactDetails = require('./data/transporter-redesign-contact-details')
 const transporterTypes = require('./data/transporter-types')
 const addressBookData = require('./data/address-book')
 const addressBookAddressTypes = require('./data/address-book-address-types')
@@ -40,8 +45,23 @@ function getUkConsignmentLookupAddresses () {
   return addressBookLookupAddresses.addresses.filter((address) => address.country === 'United Kingdom')
 }
 const addressBookLookupAddresses = require('./data/address-book-lookup-addresses')
+const {
+  getPostcodeLookupAddresses,
+  getPostcodeLookupAddressById,
+  getPostcodeLookupAddressesForId
+} = require('./utils/postcode-lookup-addresses')
+const { normalisePostcode, isFullPostcode, formatPostcode } = require('./utils/postcode')
+
+// The addresses a UK address form lists: those at the postcode the user found
+// the chosen address at, or the example addresses when there is none.
+function getUkLookupAddressesFor (selectedLookupAddressId) {
+  return getPostcodeLookupAddressesForId(selectedLookupAddressId) || getUkConsignmentLookupAddresses()
+}
 const dashboardData = require('./data/dashboard-notifications')
 const dashboardTemplates = require('./data/dashboard-templates')
+const testing3DashboardAmendNotifications = require('./data/dashboard-notifications-testing3')
+const germinalDashboardTemplates = require('./data/dashboard-templates-germinal')
+const testing3DashboardTemplates = require('./data/dashboard-templates-testing3')
 const { buildDashboardNotificationSnapshot } = require('./data/dashboard-notification-snapshots')
 const {
   DRAFT_NOTIFICATION_SEQUENCE,
@@ -69,7 +89,9 @@ const DESIGN_RELEASE_NOTIFICATION_REFERENCE = 'GBN-AG-26-7K8M2P'
 const TESTING_NOTIFICATION_REFERENCE = 'GB.2026.7963913 - CHEDA'
 const PROTOTYPE_NOTIFICATION_REFERENCE = DESIGN_RELEASE_NOTIFICATION_REFERENCE
 
-const allCommodities = commodities.concat(germinalProductCommodities)
+// The extra commodities are included so their species can be looked up. Only
+// the search in Design release 2.1, Testing 3 and Testing 4 offers them (see getSearchCommodities).
+const allCommodities = commodities.concat(germinalProductCommodities, testing3LiveCommodities)
 
 function isDesignRelease21SessionData (sessionData) {
   return Boolean(sessionData && sessionData._isDesignRelease21Version)
@@ -234,10 +256,20 @@ function getSearchCommodities (sessionData) {
   }
 
   if (type === 'live-animals') {
-    return sortCommoditiesByName(commodities)
+    return sortCommoditiesByName(hasJourneyUpdates(sessionData)
+      ? commodities.concat(testing3LiveCommodities)
+      : commodities)
   }
 
   return []
+}
+
+function getSearchCommonNamesUrl (sessionData) {
+  if (isDesignRelease21SessionData(sessionData) && getNotificationType(sessionData) !== 'live-animals') {
+    return undefined
+  }
+
+  return '/public/data/common-names-live.json'
 }
 
 function getCommodityById (commodityId) {
@@ -282,6 +314,14 @@ function isTestingSessionData (sessionData) {
 
 function isTesting3SessionData (sessionData) {
   return Boolean(sessionData && sessionData._isTesting3Version)
+}
+
+// The November 2026 updates (identification fields by commodity, removable
+// addresses and transporter, blank-friendly templates, dashboard dates and
+// Amend examples, address book uses) apply to Design release 2.1, Testing 3 and Testing 4.
+// Those are the three versions that set the Design release 2.1 flag.
+function hasJourneyUpdates (sessionData) {
+  return Boolean(sessionData && sessionData._isDesignRelease21Version)
 }
 
 function isTesting4SessionData (sessionData) {
@@ -399,6 +439,7 @@ function resetNotificationJourneySession (sessionData) {
   const testing2Session = sessionData._testing2
   const testing3Session = sessionData._testing3
   const testing4Session = sessionData._testing4
+  const entrySession = sessionData._entry
 
   Object.keys(sessionData).forEach((key) => {
     delete sessionData[key]
@@ -446,6 +487,10 @@ function resetNotificationJourneySession (sessionData) {
 
   if (testing4Session && typeof testing4Session === 'object') {
     sessionData._testing4 = testing4Session
+  }
+
+  if (entrySession && typeof entrySession === 'object') {
+    sessionData._entry = entrySession
   }
 }
 
@@ -766,13 +811,19 @@ function getSpeciesCommonName ({ commodity, species }) {
   return species.commonName || commodity.name
 }
 
-function getSelectedSpeciesLabels (speciesIds) {
+// Pass sessionData to get the label the updated versions show, which leads
+// with the common name: "African sacred ibis (Threskiornis aethiopicus)".
+function getSelectedSpeciesLabels (speciesIds, sessionData = null) {
   return speciesIds
     .map((speciesId) => {
       const match = getSpeciesMatch(speciesId)
 
       if (!match) {
         return null
+      }
+
+      if (sessionData && match.species.label) {
+        return getIdentificationSpeciesLabel(match, sessionData)
       }
 
       return match.species.label || match.species.commonName || ''
@@ -833,6 +884,10 @@ function removeSpeciesFromSession (sessionData, speciesId) {
     delete sessionData.numberOfPackages[speciesId]
   }
 
+  if (sessionData.germinalPackages && sessionData.germinalPackages[speciesId] != null) {
+    delete sessionData.germinalPackages[speciesId]
+  }
+
   if (sessionData.netWeight && sessionData.netWeight[speciesId] != null) {
     delete sessionData.netWeight[speciesId]
   }
@@ -868,6 +923,10 @@ function removeCommodityFromSession (sessionData, commodityId) {
 
       if (sessionData.numberOfPackages && sessionData.numberOfPackages[speciesId] != null) {
         delete sessionData.numberOfPackages[speciesId]
+      }
+
+      if (sessionData.germinalPackages && sessionData.germinalPackages[speciesId] != null) {
+        delete sessionData.germinalPackages[speciesId]
       }
 
       if (sessionData.netWeight && sessionData.netWeight[speciesId] != null) {
@@ -930,7 +989,7 @@ function getSelectedCommodityRows (sessionData) {
 
         return match && match.commodity.id === commodityId
       })
-    const speciesLabels = getSelectedSpeciesLabels(speciesIds)
+    const speciesLabels = getSelectedSpeciesLabels(speciesIds, sessionData)
 
     if (isOtherLiveMammalsCommodityCode(commodity)) {
       speciesIds.forEach((speciesId) => {
@@ -944,8 +1003,10 @@ function getSelectedCommodityRows (sessionData) {
           commodityId: commodity.id,
           speciesId,
           code: commodity.code,
-          name: getSpeciesCommonName(match),
-          species: getSelectedSpeciesLabels([speciesId]),
+          // The updated versions head this column "Commodity", so it holds the
+          // commodity and the species column carries the common name
+          name: hasJourneyUpdates(sessionData) ? commodity.name : getSpeciesCommonName(match),
+          species: getSelectedSpeciesLabels([speciesId], hasJourneyUpdates(sessionData) ? sessionData : null),
           numberOfAnimals: numberOfAnimals[speciesId] != null ? String(numberOfAnimals[speciesId]) : '',
           quantityLabel: 'Number of animals',
           isGerminalProduct: false,
@@ -1001,6 +1062,9 @@ function buildSpeciesConsignmentEntry (sessionData, speciesId, match) {
   const numberOfAnimals = sessionData.numberOfAnimals || {}
   const numberOfPackages = sessionData.numberOfPackages || {}
   const netWeight = sessionData.netWeight || {}
+  // Germinal products: numberOfPackages holds "Quantity (unit/pieces)" and
+  // germinalPackages holds "Number of packages"
+  const germinalPackages = sessionData.germinalPackages || {}
   const packagingFields = getPackagingFields(commodity)
   const isGerminalProduct = isGerminalProductCommodity(commodity)
 
@@ -1011,11 +1075,12 @@ function buildSpeciesConsignmentEntry (sessionData, speciesId, match) {
     commodityName: commodity.name,
     commonName: getSpeciesCommonName({ commodity, species }),
     heading: formatSpeciesDisplayTitle({ commodity, species }),
-    speciesName: species.label,
+    speciesName: getIdentificationSpeciesLabel(match, sessionData),
     isGerminalProduct,
     numberOfAnimals: numberOfAnimals[speciesId] != null ? String(numberOfAnimals[speciesId]) : '',
     netWeight: netWeight[speciesId] != null ? String(netWeight[speciesId]) : '',
     numberOfPackages: numberOfPackages[speciesId] != null ? String(numberOfPackages[speciesId]) : '',
+    germinalPackages: germinalPackages[speciesId] != null ? String(germinalPackages[speciesId]) : '',
     showPackaging: !isGerminalProduct && packagingFields.length > 0,
     packagingFields: packagingFields.map((field) => ({
       id: `${field.id}-${speciesId}`,
@@ -1171,6 +1236,56 @@ function parseNumberOfPackages (body, speciesIds) {
   })
 
   return values
+}
+
+// "Number of packages" for germinal products. Optional, like the live animals
+// field, but a value that is entered must be a whole number greater than 0.
+function parseGerminalPackages (body, speciesIds) {
+  const rawValues = body.germinalPackages && typeof body.germinalPackages === 'object'
+    ? body.germinalPackages
+    : {}
+  const values = {}
+
+  speciesIds.forEach((speciesId) => {
+    const match = getSpeciesMatch(speciesId)
+
+    if (!match || !isGerminalProductCommodity(match.commodity)) {
+      return
+    }
+
+    const value = rawValues[speciesId] != null ? rawValues[speciesId] : body[`germinalPackages[${speciesId}]`]
+
+    values[speciesId] = value != null ? String(value).trim() : ''
+  })
+
+  return values
+}
+
+function validateGerminalPackages (values) {
+  const errors = {}
+  const errorList = []
+
+  Object.keys(values).forEach((speciesId) => {
+    const value = values[speciesId]
+
+    if (value && (!/^\d+$/.test(value) || Number(value) < 1)) {
+      errors[`germinalPackages-${speciesId}`] = { text: 'Number of packages must be a whole number greater than 0' }
+      errorList.push({
+        text: 'Number of packages must be a whole number greater than 0',
+        href: `#number-of-packages-${speciesId}`
+      })
+    }
+  })
+
+  return { errors, errorList }
+}
+
+function getTotalGerminalPackageCount (sessionData) {
+  return Object.values(sessionData.germinalPackages || {}).reduce((total, value) => {
+    const count = Number(value)
+
+    return Number.isFinite(count) && count > 0 ? total + count : total
+  }, 0)
 }
 
 function parseNetWeight (body, speciesIds) {
@@ -1903,11 +2018,42 @@ function getAnimalIdentifiers (sessionData) {
   return sessionData.animalIdentifiers
 }
 
-function getIdentifierFieldsForSpecies (speciesId) {
+// Design release 2.1, Testing 3 and Testing 4 have their own
+// identification fields for live animals. Returns
+// { perAnimal, fields }, or null when the version, commodity or species is not covered.
+function getTesting3IdentificationForSpecies (speciesId, sessionData) {
+  if (!hasJourneyUpdates(sessionData)) {
+    return null
+  }
+
+  const match = getSpeciesMatch(speciesId)
+
+  if (!match || isGerminalProductCommodity(match.commodity)) {
+    return null
+  }
+
+  return getTesting3Identification(match.commodity, match.species)
+}
+
+// Flocks and batches need one set of identification details per species,
+// not one per animal.
+function isPerSpeciesIdentificationEntry (speciesId, sessionData) {
+  const testing3Identification = getTesting3IdentificationForSpecies(speciesId, sessionData)
+
+  return Boolean(testing3Identification && !testing3Identification.perAnimal)
+}
+
+function getIdentifierFieldsForSpecies (speciesId, sessionData) {
   const match = getSpeciesMatch(speciesId)
 
   if (!match) {
     return []
+  }
+
+  const testing3Identification = getTesting3IdentificationForSpecies(speciesId, sessionData)
+
+  if (testing3Identification) {
+    return testing3Identification.fields
   }
 
   const codeIdentifiers = getIdentifiersForCommodityCode(match.commodity.code)
@@ -1931,12 +2077,18 @@ function getIdentificationEntryCount (sessionData, speciesId) {
     return 1
   }
 
-  return Number((sessionData.numberOfAnimals || {})[speciesId]) || 0
+  const numberOfAnimals = Number((sessionData.numberOfAnimals || {})[speciesId]) || 0
+
+  if (isPerSpeciesIdentificationEntry(speciesId, sessionData)) {
+    return numberOfAnimals > 0 ? 1 : 0
+  }
+
+  return numberOfAnimals
 }
 
 function hasAnimalIdentifiersRequired (sessionData) {
   return normalizeSelectedSpecies(sessionData.selectedSpecies).some((speciesId) => {
-    return getIdentifierFieldsForSpecies(speciesId).length > 0
+    return getIdentifierFieldsForSpecies(speciesId, sessionData).length > 0
   })
 }
 
@@ -1958,7 +2110,7 @@ function hasSavedGerminalIdentifierEntry (sessionData, speciesId) {
 }
 
 function hasAtLeastOneAnimalIdentifierForSpecies (sessionData, speciesId) {
-  const fields = getIdentifierFieldsForSpecies(speciesId)
+  const fields = getIdentifierFieldsForSpecies(speciesId, sessionData)
 
   if (!fields.length) {
     return true
@@ -1988,12 +2140,59 @@ function hasMinimumAnimalIdentifiersForSubmit (sessionData) {
   })
 }
 
-function isAnimalIdentifierEntryComplete (animal, fields) {
-  return fields.every((field) => {
-    const value = animal[field.id]
+function hasIdentifierFieldValue (animal, field) {
+  const value = animal ? animal[field.id] : null
 
-    return value != null && String(value).trim() !== ''
+  return value != null && String(value).trim() !== ''
+}
+
+// Fields flagged countsAsIdentifier need at least one of them
+// entered. Without that flag, every field must be entered.
+function getRequiredOneOfIdentifierFields (fields) {
+  return fields.filter((field) => field.countsAsIdentifier)
+}
+
+function isAnimalIdentifierEntryComplete (animal, fields) {
+  const requiredOneOfFields = getRequiredOneOfIdentifierFields(fields)
+
+  if (requiredOneOfFields.length) {
+    return requiredOneOfFields.some((field) => hasIdentifierFieldValue(animal, field))
+  }
+
+  return fields.every((field) => hasIdentifierFieldValue(animal, field))
+}
+
+function lowerCaseFirstLetter (text) {
+  return text.charAt(0).toLowerCase() + text.slice(1)
+}
+
+function getMissingIdentifierError (fields, values, speciesId) {
+  const requiredOneOfFields = getRequiredOneOfIdentifierFields(fields)
+
+  if (!requiredOneOfFields.length || isAnimalIdentifierEntryComplete(values, fields)) {
+    return null
+  }
+
+  return {
+    key: `identifier-${speciesId}-${requiredOneOfFields[0].id}`,
+    text: requiredOneOfFields.length > 1
+      ? 'Enter at least one identifier'
+      : `Enter a ${lowerCaseFirstLetter(requiredOneOfFields[0].label)}`
+  }
+}
+
+// The saved animals table only shows by-commodity fields that have been used,
+// so a long field list does not turn into a long row of empty columns.
+function getSavedAnimalTableFields (fields, speciesSaved) {
+  if (!fields.some((field) => field.group)) {
+    return fields
+  }
+
+  const usedFields = fields.filter((field) => {
+    return speciesSaved.some((animal) => hasIdentifierFieldValue(animal, field))
   })
+
+  return usedFields.length ? usedFields : getRequiredOneOfIdentifierFields(fields)
 }
 
 function hasAnimalIdentifiersComplete (sessionData) {
@@ -2001,7 +2200,7 @@ function hasAnimalIdentifiersComplete (sessionData) {
   const saved = getAnimalIdentifiers(sessionData)
 
   return speciesIds.every((speciesId) => {
-    const fields = getIdentifierFieldsForSpecies(speciesId)
+    const fields = getIdentifierFieldsForSpecies(speciesId, sessionData)
     const total = getIdentificationEntryCount(sessionData, speciesId)
 
     if (fields.length === 0) {
@@ -2026,6 +2225,25 @@ function hasAnimalIdentifiersComplete (sessionData) {
   })
 }
 
+// The species name on the commodity details and identification details pages.
+// The updated versions lead with the common name, for example "African sacred ibis (Threskiornis
+// aethiopicus)". It is left out when there is none, or when it would only
+// repeat the commodity name above it or the Latin name.
+function getIdentificationSpeciesLabel (match, sessionData) {
+  const latinName = match.species.label
+  const commonName = String(match.species.commonName || '').trim()
+
+  if (!hasJourneyUpdates(sessionData) || !commonName) {
+    return latinName
+  }
+
+  const repeats = [match.commodity.name, latinName].some((text) => {
+    return String(text || '').trim().toLowerCase() === commonName.toLowerCase()
+  })
+
+  return repeats ? latinName : `${commonName} (${latinName})`
+}
+
 function getSpeciesIdentificationState (sessionData, speciesId) {
   const match = getSpeciesMatch(speciesId)
 
@@ -2033,7 +2251,7 @@ function getSpeciesIdentificationState (sessionData, speciesId) {
     return null
   }
 
-  const fields = getIdentifierFieldsForSpecies(speciesId)
+  const fields = getIdentifierFieldsForSpecies(speciesId, sessionData)
 
   if (fields.length === 0) {
     return null
@@ -2045,8 +2263,10 @@ function getSpeciesIdentificationState (sessionData, speciesId) {
     return null
   }
 
-  const speciesLabel = match.species.label
+  const speciesLabel = getIdentificationSpeciesLabel(match, sessionData)
   const isGerminalProduct = isGerminalProductCommodity(match.commodity)
+  const isPerSpeciesEntry = isPerSpeciesIdentificationEntry(speciesId, sessionData)
+  const isSingleEntryForm = isGerminalProduct || isPerSpeciesEntry
   const saved = getAnimalIdentifiers(sessionData)
   const speciesSaved = saved[speciesId] || []
   let activeAnimal = null
@@ -2058,7 +2278,7 @@ function getSpeciesIdentificationState (sessionData, speciesId) {
       activeAnimal = {
         animalNumber: index + 1,
         identifierValues: animal,
-        headingText: isGerminalProduct
+        headingText: isSingleEntryForm
           ? `Enter details for ${speciesLabel}`
           : `Enter details for ${speciesLabel} ${index + 1} of ${total}`
       }
@@ -2066,8 +2286,9 @@ function getSpeciesIdentificationState (sessionData, speciesId) {
     }
   }
 
-  // Germinal products use a single editable form, not the multi-animal save flow.
-  if (isGerminalProduct && !activeAnimal) {
+  // Germinal products, flocks and batches use a single editable form, not the
+  // multi-animal save flow.
+  if (isSingleEntryForm && !activeAnimal) {
     activeAnimal = {
       animalNumber: 1,
       identifierValues: speciesSaved[0] || {},
@@ -2075,10 +2296,12 @@ function getSpeciesIdentificationState (sessionData, speciesId) {
     }
   }
 
+  const savedFields = getSavedAnimalTableFields(fields, speciesSaved)
   const panelContext = {
     speciesId,
     speciesLabel,
-    identifierFields: fields
+    identifierFields: savedFields,
+    isSingleEntry: isPerSpeciesEntry
   }
   const savedAnimals = isGerminalProduct
     ? []
@@ -2095,9 +2318,14 @@ function getSpeciesIdentificationState (sessionData, speciesId) {
     isGerminalProduct,
     panelHeaderText: speciesLabel,
     changeCountLabel: isGerminalProduct ? 'Change number of commodities' : 'Change number of animals',
-    isComplete: isGerminalProduct ? false : !activeAnimal,
+    savedFields,
+    // Shown wherever the commodity has identifier fields, even if it has only one
+    identifierHint: fields.some((field) => field.group === 'identifier')
+      ? 'Enter at least one identifier.'
+      : null,
+    isComplete: isSingleEntryForm ? false : !activeAnimal,
     activeAnimal,
-    savedAnimals: completeSavedAnimals,
+    savedAnimals: isPerSpeciesEntry ? [] : completeSavedAnimals,
     savedAnimalsTable: isGerminalProduct ? null : buildSavedAnimalsTable(panelContext, completeSavedAnimals)
   }
 }
@@ -2134,7 +2362,7 @@ function buildAnimalIdentificationCommodityGroups (sessionData, locals = {}) {
 }
 
 function getRemainingAnimalIdentifierCountForSpecies (sessionData, speciesId) {
-  const fields = getIdentifierFieldsForSpecies(speciesId)
+  const fields = getIdentifierFieldsForSpecies(speciesId, sessionData)
 
   if (fields.length === 0) {
     return 0
@@ -2285,6 +2513,12 @@ function validateAnimalIdentifiers (identifierFields, rawIdentifiers, speciesId 
       ? String(rawIdentifiers[field.id]).trim()
       : ''
 
+    // A selection that is not in the list is treated as no selection.
+    if (field.type === 'select' && !(field.options || []).includes(value)) {
+      values[field.id] = ''
+      return
+    }
+
     values[field.id] = value
 
     if (!value) {
@@ -2316,7 +2550,9 @@ function getSavedAnimalsForSpecies (sessionData, context) {
 
   return animals.map((animal, index) => ({
     index,
-    label: `${context.speciesLabel} ${index + 1}`,
+    label: context.isSingleEntry
+      ? context.speciesLabel
+      : `${context.speciesLabel} ${index + 1}`,
     identifierValues: context.identifierFields.map((field) => ({
       id: field.id,
       value: animal[field.id] || ''
@@ -2370,7 +2606,10 @@ function getUkAirportDisplayOptions () {
 function isValidPortOfEntry (portOfEntry) {
   const normalised = (portOfEntry || '').trim().toLowerCase()
 
-  return getUkAirportDisplayOptions().some((option) => option.toLowerCase() === normalised)
+  // Accept "London Heathrow - LHR" (as chosen from the list) or the name on
+  // its own (as stored on draft notifications opened from the dashboard).
+  return getUkAirportDisplayOptions().some((option) => option.toLowerCase() === normalised) ||
+    ukAirports.some((airport) => airport.name.toLowerCase() === normalised)
 }
 
 function isValidExitBorderControlPost (exitBorderControlPost) {
@@ -2606,7 +2845,89 @@ function isConsignmentAddressSectionActive (sessionData, sectionId) {
   return getSessionConsignmentAddressSections(sessionData).some((section) => section.id === sectionId)
 }
 
+// The updated versions let the user remove an address or the CPH number, in a
+// notification or a template. A template keeps what was removed blank, so the
+// person using the template fills it in.
+function canRemoveConsignmentAddresses (sessionData) {
+  return hasJourneyUpdates(sessionData)
+}
+
+function getRemovableConsignmentAddressSection (sectionId) {
+  return consignmentAddressSections.find((section) => {
+    return section.id === sectionId && (section.isCph || section.isPermanentAddress || section.selectable)
+  })
+}
+
+function removeConsignmentAddressFromSection (sessionData, sectionId) {
+  const section = getRemovableConsignmentAddressSection(sectionId)
+
+  if (!section || !canRemoveConsignmentAddresses(sessionData)) {
+    return false
+  }
+
+  if (section.isCph) {
+    sessionData[section.sessionCphKey] = null
+  } else {
+    sessionData[section.sessionAddressKey] = null
+    sessionData[section.sessionAddressIdKey] = null
+  }
+
+  // The permanent address can also be "same as destination" or one per animal.
+  if (section.isPermanentAddress) {
+    sessionData.permanentAddressSameAsDestination = null
+    sessionData.permanentAddressSummary = null
+    sessionData.permanentAnimalAddresses = {}
+  }
+
+  return true
+}
+
+// The updated versions list the permanent address of every animal that needs one, in
+// place of a single address or a "added for N animals" summary.
+function buildPermanentAddressAnimalDisplayList (sessionData) {
+  if (!hasJourneyUpdates(sessionData)) {
+    return null
+  }
+
+  const saved = getPermanentAnimalAddresses(sessionData)
+  const animals = buildPermanentAddressAnimalList(sessionData).map((animal) => ({
+    label: animal.heading,
+    address: formatConsignmentAddressForDisplay((saved[animal.key] || {}).address)
+  }))
+
+  return animals.some((animal) => animal.address) ? animals : null
+}
+
 function buildConsignmentAddressSections (sessionData) {
+  const canRemove = canRemoveConsignmentAddresses(sessionData)
+
+  return buildConsignmentAddressSectionStates(sessionData).map((sectionState) => {
+    const animalAddresses = sectionState.isPermanentAddress
+      ? buildPermanentAddressAnimalDisplayList(sessionData)
+      : null
+    const section = animalAddresses
+      ? { ...sectionState, animalAddresses, changeHref: sectionState.changeHref || sectionState.href }
+      : sectionState
+    const hasValue = Boolean(
+      section.selectedAddress ||
+      section.selectedAddressSummary ||
+      section.selectedCphNumber ||
+      section.animalAddresses
+    )
+
+    if (!canRemove || !hasValue || !getRemovableConsignmentAddressSection(section.id)) {
+      return section
+    }
+
+    return {
+      ...section,
+      removeAction: `remove-address:${section.id}`,
+      removeText: section.isCph ? 'Remove CPH number' : `Remove ${section.heading.toLowerCase()}`
+    }
+  })
+}
+
+function buildConsignmentAddressSectionStates (sessionData) {
   const hasConsigneeAddress = Boolean(sessionData.consigneeAddress)
   const hasPlaceOfOriginAddress = Boolean(sessionData.placeOfOriginAddress)
 
@@ -2894,7 +3215,12 @@ function buildPermanentAddressReviewRows (sessionData) {
   })
 }
 
-function getPermanentAddressAnimalLabel (match, animalNumber) {
+function getPermanentAddressAnimalLabel (match, animalNumber, sessionData) {
+  // The updated versions lead with the common name, for example "Domestic dog (Canis familiaris) 1"
+  if (hasJourneyUpdates(sessionData)) {
+    return `${getSpeciesCommonName(match)} (${match.species.label}) ${animalNumber}`
+  }
+
   return `${match.species.label} ${animalNumber}`
 }
 
@@ -2928,7 +3254,7 @@ function buildPermanentAddressAnimalList (sessionData) {
     }
 
     const total = Number((sessionData.numberOfAnimals || {})[speciesId]) || 0
-    const identifierFields = getIdentifierFieldsForSpecies(speciesId)
+    const identifierFields = getIdentifierFieldsForSpecies(speciesId, sessionData)
     const speciesSaved = savedIdentifiers[speciesId] || []
 
     for (let index = 0; index < total; index++) {
@@ -2946,7 +3272,7 @@ function buildPermanentAddressAnimalList (sessionData) {
         key: animalKey,
         speciesId,
         animalIndex: index,
-        heading: getPermanentAddressAnimalLabel(match, index + 1),
+        heading: getPermanentAddressAnimalLabel(match, index + 1, sessionData),
         identifiers,
         savedChoice: savedAddresses[animalKey] ? savedAddresses[animalKey].choice : ''
       })
@@ -3465,12 +3791,190 @@ function getSessionTransporters (sessionData) {
 }
 
 function getAllTransporters (sessionData = {}) {
+  // The transporter redesign also lists example Northern Ireland transporters
+  if (sessionData && sessionData.transporterDesign === 'new') {
+    const deletedIds = sessionData.deletedTransporterIds || []
+    const edits = sessionData.transporterEdits || {}
+
+    // Northern Ireland transporters can be changed or deleted in the redesign
+    return [
+      ...getSessionTransporters(sessionData),
+      ...northernIrelandTransporters,
+      ...greatBritainTransporters.transporters,
+      ...transporters.filter((transporter) => !greatBritainTransporters.replacedTransporterIds.includes(transporter.id))
+    ]
+      .filter((transporter) => !deletedIds.includes(transporter.id))
+      .map((transporter) => ({
+        ...transporter,
+        ...(transporterRedesignContactDetails[transporter.id] || {}),
+        ...(edits[transporter.id] || {})
+      }))
+  }
+
   return [...getSessionTransporters(sessionData), ...transporters]
 }
 
-function buildTransporterResults (searchQuery = '', sessionData = {}) {
+// Design release 2.1 asks for the transporter type first, then shows a list
+// of only commercial or only private transporters
+const TRANSPORTER_TYPE_FLOW_BASE = '/design-release-2.1'
+const TRANSPORTER_LIST_TYPES = ['commercial', 'private']
+
+// The redesign sits alongside the original design so both can be demonstrated.
+// Add ?transporter-design=new (or =original) to the Design release 2.1
+// dashboard or transporter page to switch. The choice is kept in the session.
+function applyTransporterDesignChoice (req, res) {
+  const choice = String((req.query && req.query['transporter-design']) || '').trim().toLowerCase()
+
+  if (
+    res && res.locals && res.locals.journeyBasePath === TRANSPORTER_TYPE_FLOW_BASE &&
+    ['new', 'original'].includes(choice)
+  ) {
+    req.session.data.transporterDesign = choice
+  }
+}
+
+function isTransporterTypeFlow (req, res) {
+  return Boolean(
+    res && res.locals && res.locals.journeyBasePath === TRANSPORTER_TYPE_FLOW_BASE &&
+    req && req.session && req.session.data && req.session.data.transporterDesign === 'new'
+  )
+}
+
+function normaliseTransporterListType (value) {
+  const type = String(value || '').trim().toLowerCase()
+
+  return TRANSPORTER_LIST_TYPES.includes(type) ? type : ''
+}
+
+// Transporters authorised by DAERA are added by users, so users can change or
+// delete them. Transporters approved by APHA in Great Britain are read only.
+function isNorthernIrelandTransporter (transporter) {
+  if (!transporter || normaliseTransporterListType(transporter.type) !== 'commercial') {
+    return false
+  }
+
+  return transporter.approvedBy
+    ? transporter.approvedBy === 'Northern Ireland'
+    : transporter.status === 'New'
+}
+
+// In the redesign, users can change or delete Northern Ireland commercial
+// transporters and any private transporter
+function canManageTransporter (transporter) {
+  return isNorthernIrelandTransporter(transporter) ||
+    Boolean(transporter && normaliseTransporterListType(transporter.type) === 'private')
+}
+
+function getTransporterEditForm (transporter) {
+  const details = transporter.details || {}
+  const parts = String(transporter.address || '').split(',').map((part) => part.trim()).filter(Boolean)
+  // Without saved address lines, read them from "line 1, [line 2,] town, county, postcode"
+  const fromAddress = parts.length >= 4
+    ? {
+        addressLine1: parts[0],
+        addressLine2: parts.slice(1, parts.length - 3).join(', '),
+        townOrCity: parts[parts.length - 3],
+        county: parts[parts.length - 2],
+        postcode: parts[parts.length - 1]
+      }
+    : { addressLine1: parts[0] || '', addressLine2: '', townOrCity: parts[1] || '', county: '', postcode: parts[2] || '' }
+
+  return {
+    authorisationNumber: transporter.approvalNumber || '',
+    name: transporter.name || '',
+    addressLine1: details.addressLine1 || fromAddress.addressLine1,
+    addressLine2: details.addressLine1 ? (details.addressLine2 || '') : fromAddress.addressLine2,
+    townOrCity: details.townOrCity || fromAddress.townOrCity,
+    county: details.addressLine1 ? (details.county || '') : fromAddress.county,
+    postcode: details.postcode || fromAddress.postcode,
+    email: transporter.email != null ? transporter.email : (details.email || ''),
+    phone: transporter.telephone != null ? transporter.telephone : (details.phone || '')
+  }
+}
+
+function parseTransporterEditFormBody (body) {
+  const field = (name) => String(body[name] || '').trim()
+
+  return {
+    authorisationNumber: field('transporterEditAuthorisationNumber'),
+    name: field('transporterEditName'),
+    addressLine1: field('transporterEditAddressLine1'),
+    addressLine2: field('transporterEditAddressLine2'),
+    townOrCity: field('transporterEditTownOrCity'),
+    county: field('transporterEditCounty'),
+    postcode: field('transporterEditPostcode'),
+    email: field('transporterEditEmail'),
+    phone: field('transporterEditPhone')
+  }
+}
+
+function validateTransporterEditForm (form, isPrivate = false) {
+  const errors = {}
+  const errorList = []
+  const addError = (key, text, href) => {
+    errors[key] = { text }
+    errorList.push({ text, href })
+  }
+
+  if (!isPrivate && !form.authorisationNumber) {
+    addError('transporterEditAuthorisationNumber', 'Enter a transporter authorisation number', '#transporter-edit-authorisation-number')
+  }
+
+  if (!form.name) {
+    addError('transporterEditName', 'Enter a name or organisation name', '#transporter-edit-name')
+  }
+
+  if (!form.addressLine1) {
+    addError('transporterEditAddressLine1', 'Enter address line 1', '#transporter-edit-address-line-1')
+  }
+
+  if (!form.townOrCity) {
+    addError('transporterEditTownOrCity', 'Enter a town or city', '#transporter-edit-town-or-city')
+  }
+
+  if (isPrivate) {
+    if (!form.postcode) {
+      addError('transporterEditPostcode', 'Enter a postcode', '#transporter-edit-postcode')
+    }
+  } else if (!form.postcode || !isUkPostcode(form.postcode) || !/^bt/i.test(form.postcode)) {
+    addError('transporterEditPostcode', 'Enter a full Northern Ireland postcode, like BT1 5GS', '#transporter-edit-postcode')
+  }
+
+  return { errors, errorList }
+}
+
+// Finds a transporter the user can change or delete, for those pages.
+// Anything else goes back to the transporter page.
+function getManageableTransporter (req, res) {
+  const transporter = isTransporterTypeFlow(req, res)
+    ? getTransporterById((req.params.transporterId || '').trim(), req.session.data)
+    : null
+
+  return canManageTransporter(transporter) ? transporter : null
+}
+
+function getTransporterListPath (transporter) {
+  return `/transporter?type=${normaliseTransporterListType(transporter.type) || 'commercial'}`
+}
+
+function renderTransporterEditPage (req, res, transporter, locals = {}) {
+  return res.render('transporter-edit', {
+    backLink: getTransporterListPath(transporter),
+    isPrivate: normaliseTransporterListType(transporter.type) === 'private',
+    formAction: `/transporter/${encodeURIComponent(transporter.id)}/edit`,
+    formValues: getTransporterEditForm(transporter),
+    notificationReference: req.session.data.notificationReference || PROTOTYPE_NOTIFICATION_REFERENCE,
+    data: req.session.data,
+    ...locals
+  })
+}
+
+function buildTransporterResults (searchQuery = '', sessionData = {}, listType = '', addressBookBasePath = '/address-book') {
   const query = searchQuery.trim().toLowerCase()
-  const allTransporters = getAllTransporters(sessionData)
+  const allTransporters = getAllTransporters(sessionData).filter((transporter) =>
+    !listType || normaliseTransporterListType(transporter.type) === listType
+  )
+  const returnPath = listType ? `/transporter?type=${listType}` : '/transporter'
   const filtered = query
     ? allTransporters.filter((transporter) => formatTransporterForSearch(transporter).includes(query))
     : allTransporters
@@ -3479,9 +3983,28 @@ function buildTransporterResults (searchQuery = '', sessionData = {}) {
     transporters: filtered.map((transporter) => ({
       ...transporter,
       searchText: formatTransporterForSearch(transporter),
-      viewHref: buildAddressViewHref(transporter.id, '/transporter')
+      viewHref: buildAddressViewHref(transporter.id, returnPath, addressBookBasePath),
+      // Shown under the address in the redesign's lists
+      contactPhone: transporter.telephone != null ? transporter.telephone : ((transporter.details || {}).phone || ''),
+      contactEmail: transporter.email != null ? transporter.email : ((transporter.details || {}).email || ''),
+      canManage: canManageTransporter(transporter),
+      approvedBy: isNorthernIrelandTransporter(transporter) ? 'DAERA' : 'APHA',
+      editHref: `/transporter/${encodeURIComponent(transporter.id)}/edit`,
+      deleteHref: `/transporter/${encodeURIComponent(transporter.id)}/delete`
     }))
   }
+}
+
+function renderTransporterTypePage (req, res, locals = {}) {
+  const sessionData = req.session.data
+
+  return res.render('transporter-type', {
+    backLink: getJourneyBackLink(req, '/notification-hub'),
+    notificationReference: sessionData.notificationReference || PROTOTYPE_NOTIFICATION_REFERENCE,
+    selectedTransporterType: normaliseTransporterListType(sessionData.transporter && sessionData.transporter.type),
+    data: sessionData,
+    ...locals
+  })
 }
 
 function renderTransporterPage (req, res, locals = {}) {
@@ -3494,19 +4017,45 @@ function renderTransporterPage (req, res, locals = {}) {
     delete sessionData.transporterSuccessMessage
   }
 
-  return res.render('transporter', {
+  return res.render(isTransporterTypeFlow(req, res) ? 'transporter-redesign' : 'transporter', {
     backLink: getJourneyBackLink(req, '/notification-hub'),
     fromTemplateReview,
     notificationReference: sessionData.notificationReference || PROTOTYPE_NOTIFICATION_REFERENCE,
-    transporterResults: buildTransporterResults(searchQuery, sessionData),
+    // The redesign's example transporters only exist inside this version, so
+    // View details has to open this version's address book, not the shared one
+    transporterResults: buildTransporterResults(
+      searchQuery,
+      sessionData,
+      locals.transporterListType || '',
+      isTransporterTypeFlow(req, res) ? getAddressBookBasePath(res) : '/address-book'
+    ),
     selectedTransporterId: locals.selectedTransporterId != null
       ? locals.selectedTransporterId
-      : sessionData.transporterId || '',
+      : sessionData.transporterId || getMatchingTransporterIdForSession(sessionData) || '',
     searchQuery,
     successMessage,
     data: sessionData,
     ...locals
   })
+}
+
+// A template keeps its transporter's details but not which one in the list it
+// was. The updated versions find it again by name and approval number, so its row is
+// selected when the list is shown.
+function getMatchingTransporterIdForSession (sessionData) {
+  const selected = sessionData.transporter
+
+  if (!hasJourneyUpdates(sessionData) || !selected || !selected.name) {
+    return null
+  }
+
+  const normalise = (value) => String(value || '').trim().toLowerCase()
+  const match = getAllTransporters(sessionData).find((transporter) => {
+    return normalise(transporter.name) === normalise(selected.name) &&
+      (!selected.approvalNumber || normalise(transporter.approvalNumber) === normalise(selected.approvalNumber))
+  })
+
+  return match ? match.id : null
 }
 
 function syncTransporterSession (sessionData, transporter) {
@@ -3578,6 +4127,13 @@ function validateTransporterType (transporterType) {
 }
 
 function redirectIfTransporterAddTypeNot (req, res, expectedType) {
+  // Design release 2.1 links to each add journey from its own transporter
+  // list, so the type is already known
+  if (isTransporterTypeFlow(req, res)) {
+    req.session.data.transporterAddType = expectedType
+    return false
+  }
+
   if (req.session.data.transporterAddType === expectedType) {
     return false
   }
@@ -3932,9 +4488,33 @@ function renderTransporterAddPrivatePage (req, res, locals = {}) {
   const sessionData = req.session.data
   const formValues = locals.formValues || getTransporterPrivateForm(sessionData)
   const fromAddressBook = Boolean(sessionData.addressBookAddingTransporter)
+  // UK postcode lookup in the updated versions; other countries use manual entry
+  const showAddressLookup = Boolean(res.locals.isDesignRelease2Version)
+  const privateAddressErrors = [
+    'transporterPrivateAddressLine1',
+    'transporterPrivateTownOrCity',
+    'transporterPrivatePostcode',
+    'transporterPrivateCountry'
+  ]
+  const lookupStep = !showAddressLookup
+    ? ''
+    : (locals.lookupStep || ((
+        formValues.addressLine1 ||
+        (sessionData.errors && privateAddressErrors.some((field) => sessionData.errors[field])) ||
+        locals.showDetails
+      )
+        ? 'details'
+        : 'postcode'))
 
-  return res.render('transporter-add-private', {
-    backLink: '/transporter/add',
+  return res.render(isTransporterTypeFlow(req, res) ? 'transporter-add-private-redesign' : 'transporter-add-private', {
+    backLink: isTransporterTypeFlow(req, res) && !fromAddressBook
+      ? '/transporter?type=private'
+      : '/transporter/add',
+    showDuplicateWarning: isTransporterTypeFlow(req, res) && !fromAddressBook,
+    showAddressLookup,
+    lookupStep,
+    lookupPostcode: '',
+    lookupResultItems: [],
     formValues,
     countryItems: buildAddressBookCountryItems(formValues.country),
     cancelButtonText: fromAddressBook
@@ -3969,8 +4549,28 @@ function renderTransporterAddCommercialPage (req, res, locals = {}) {
       Boolean(formValues.addressLine1)
     )
 
-  return res.render('transporter-add-commercial', {
-    backLink: '/transporter/add',
+  // Steps: transporter (authorisation number), postcode, results, details (name, address, contact)
+  const requestedStep = String((req.query && req.query.step) || '').trim()
+  const lookupStep = !showAddressLookup
+    ? ''
+    : (locals.lookupStep || (['transporter', 'postcode'].includes(requestedStep) ? requestedStep : 'transporter'))
+  const commercialStepBackLinks = {
+    postcode: '/transporter/add/commercial?step=transporter',
+    results: '/transporter/add/commercial?step=postcode',
+    details: '/transporter/add/commercial?step=postcode'
+  }
+
+  return res.render(isTransporterTypeFlow(req, res) ? 'transporter-add-commercial-redesign' : 'transporter-add-commercial', {
+    lookupPostcode: '',
+    lookupResultItems: [],
+    backLink: commercialStepBackLinks[lookupStep] || (
+      isTransporterTypeFlow(req, res) && !sessionData.addressBookAddingTransporter
+        ? '/transporter?type=commercial'
+        : '/transporter/add'
+    ),
+    showDuplicateWarning: isTransporterTypeFlow(req, res) && !sessionData.addressBookAddingTransporter,
+    northernIrelandOnly: isTransporterTypeFlow(req, res),
+    postcodeLookupLabel: isTransporterTypeFlow(req, res) ? 'Enter a Northern Ireland postcode' : '',
     notificationReference: sessionData.notificationReference || PROTOTYPE_NOTIFICATION_REFERENCE,
     formValues,
     countryItems: buildCommercialTransporterCountryItems(),
@@ -3992,7 +4592,9 @@ function renderTransporterAddCommercialPage (req, res, locals = {}) {
       ? locals.selectedLookupAddressId
       : '',
     data: sessionData,
-    ...locals
+    ...locals,
+    lookupStep,
+    showManualAddress: showAddressLookup ? lookupStep === 'details' : showManualAddress
   })
 }
 
@@ -4161,7 +4763,7 @@ function renderConsignmentAddressSelectPage (section, req, res, locals = {}) {
       : sessionData[section.sessionAddressIdKey] || '',
     searchQuery,
     addAddressHref: isDesignRelease21SessionData(sessionData)
-      ? `${section.path}/add-address`
+      ? `${section.path}/${consignmentAddAddressUsesLookup(section.id) ? 'find-address' : 'add-address'}`
       : `/address-book/add?from=${section.id}`,
     successMessage,
     data: sessionData,
@@ -4202,6 +4804,168 @@ function parseConsignmentAddressUses (rawValue, sectionId) {
     .filter((value) => allowedValues.has(value))
 }
 
+// Postcode lookup for adding a UK address, following the GOV.UK "Addresses"
+// pattern: enter a postcode, select an address from the list, then check the
+// details. Every step offers "Enter address manually".
+function formatUkPostcode (value) {
+  const compact = String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+
+  if (compact.length < 5) {
+    return compact
+  }
+
+  return `${compact.slice(0, -3)} ${compact.slice(-3)}`
+}
+
+function isUkPostcode (value) {
+  return /^[A-Z]{1,2}\d[A-Z\d]? \d[A-Z]{2}$/.test(formatUkPostcode(value))
+}
+
+// Real registered office addresses at the postcode (Companies House data).
+// None found means the user is asked to check the postcode or enter the
+// address manually, the same as on the find an address pages.
+function findPostcodeLookupAddresses (postcode) {
+  return getPostcodeLookupAddresses(postcode)
+}
+
+function buildPostcodeLookupResultItems (postcode, selectedId, sourceAddresses) {
+  const seen = new Set()
+
+  return findPostcodeLookupAddresses(postcode, sourceAddresses)
+    .map((address) => ({
+      value: address.id,
+      text: String(address.id).indexOf('ch-') === 0
+        ? address.label
+        : [
+            address.manual.nameOrOrganisation,
+            address.manual.addressLine1,
+            address.manual.addressLine2,
+            address.manual.townOrCity,
+            postcode
+          ].filter(Boolean).join(', '),
+      checked: address.id === selectedId
+    }))
+    // The example data lists some addresses more than once
+    .filter((item) => {
+      if (seen.has(item.text)) {
+        return false
+      }
+
+      seen.add(item.text)
+
+      return true
+    })
+}
+
+// Handles the "Find address" and "Continue" (address chosen) steps. Returns the
+// page options for the next step, or null when the form is the final save.
+function getAddAddressPostcodeLookupLocals (req, showAddressLookup, sourceAddresses) {
+  const action = String((req.body && req.body.action) || '').trim()
+
+  if (!showAddressLookup || (action !== 'find' && action !== 'choose')) {
+    return null
+  }
+
+  const rawPostcode = String(req.body.addressPostcode || '').trim()
+  const postcode = formatUkPostcode(rawPostcode)
+  const setError = (key, text, href) => {
+    req.session.data.errorList = [{ text, href }]
+    req.session.data.errors = { [key]: { text } }
+  }
+
+  req.session.data.errorList = null
+  req.session.data.errors = null
+
+  if (!rawPostcode) {
+    setError('addressPostcode', 'Enter a postcode', '#address-postcode')
+
+    return { lookupStep: 'postcode', lookupPostcode: '' }
+  }
+
+  if (!isUkPostcode(rawPostcode)) {
+    setError('addressPostcode', 'Enter a full UK postcode', '#address-postcode')
+
+    return { lookupStep: 'postcode', lookupPostcode: rawPostcode }
+  }
+
+  const selectedId = String(req.body.addressBookLookupAddressId || '').trim()
+  const selectedAddress = action === 'choose' ? getAddressDetailsFromLookup(selectedId) : null
+
+  if (action === 'choose' && !selectedAddress) {
+    setError('addressBookLookupAddressId', 'Select an address', '#address-result')
+  }
+
+  if (!selectedAddress) {
+    const lookupResultItems = buildPostcodeLookupResultItems(postcode, '', sourceAddresses)
+
+    if (!lookupResultItems.length) {
+      setError(
+        'addressPostcode',
+        `No addresses found for ${postcode}. Check the postcode or enter the address manually`,
+        '#address-postcode'
+      )
+
+      return { lookupStep: 'postcode', lookupPostcode: postcode }
+    }
+
+    return {
+      lookupStep: 'results',
+      lookupPostcode: postcode,
+      lookupResultItems
+    }
+  }
+
+  return {
+    lookupStep: 'details',
+    lookupPostcode: postcode,
+    showManualAddress: true,
+    selectedLookupAddressId: selectedId,
+    manualAddress: {
+      ...selectedAddress,
+      postcode,
+      country: 'United Kingdom',
+      email: '',
+      phone: ''
+    }
+  }
+}
+
+// The heading names the type of address being added, for example
+// "Add an address for an importer"
+function getConsignmentAddAddressHeading (sectionId) {
+  const addressUse = CONSIGNMENT_SECTION_ADDRESS_TYPE_MAP[sectionId] || ''
+  const label = addressUse ? getAddressBookAddressTypeLabel(addressUse) : ''
+
+  if (!label) {
+    return 'Add an address'
+  }
+
+  return `Add an address for ${/^[aeiou]/i.test(label) ? 'an' : 'a'} ${label.toLowerCase()}`
+}
+
+// "Enter address manually" links: the find an address pages send manual=true
+function isManualAddressRequest (req) {
+  const manual = req.query && req.query.manual
+
+  return manual === '1' || manual === 'true'
+}
+
+function getAddAddressLookupStep (req, showAddressLookup, showManualAddress, locals = {}) {
+  if (!showAddressLookup) {
+    return ''
+  }
+
+  if (locals.lookupStep) {
+    return locals.lookupStep
+  }
+
+  if (req.query && req.query.change === '1') {
+    return 'postcode'
+  }
+
+  return (showManualAddress || isManualAddressRequest(req)) ? 'details' : 'postcode'
+}
+
 function renderConsignmentAddAddressPage (section, req, res, locals = {}) {
   const sessionData = req.session.data
   const showAddressLookup = consignmentAddAddressUsesLookup(section.id)
@@ -4231,15 +4995,20 @@ function renderConsignmentAddAddressPage (section, req, res, locals = {}) {
       )
     )
 
+  const lookupStep = getAddAddressLookupStep(req, showAddressLookup, showManualAddress, locals)
+
   return res.render('consignment-add-address', {
-    backLink: section.path,
+    backLink: showAddressLookup ? `${section.path}/find-address` : section.path,
+    lookupStep,
+    lookupPostcode: '',
+    lookupResultItems: [],
     cancelHref: `${versionBasePath}/notification-hub`,
     formAction: `${section.path}/add-address`,
     sectionId: section.id,
     defaultAddressUseLabel,
     defaultAddressUseArticle,
     showAddressLookup,
-    showManualAddress,
+    showManualAddress: showAddressLookup ? lookupStep === 'details' : showManualAddress,
     notificationReference: sessionData.notificationReference || PROTOTYPE_NOTIFICATION_REFERENCE,
     manualAddress,
     countryItems: showAddressLookup
@@ -4256,7 +5025,7 @@ function renderConsignmentAddAddressPage (section, req, res, locals = {}) {
         },
         ...buildAddressBookCountryItems(manualAddress.country)
       ],
-    lookupAddressesJson: JSON.stringify(getUkConsignmentLookupAddresses()),
+    lookupAddressesJson: JSON.stringify(getUkLookupAddressesFor(locals.selectedLookupAddressId)),
     addressLookup: locals.addressLookup != null
       ? locals.addressLookup
       : '',
@@ -4268,7 +5037,9 @@ function renderConsignmentAddAddressPage (section, req, res, locals = {}) {
       ? locals.selectedAddressUses
       : getDefaultConsignmentAddressUses(section.id),
     data: sessionData,
-    ...locals
+    ...locals,
+    lookupStep,
+    showManualAddress: showAddressLookup ? lookupStep === 'details' : showManualAddress
   })
 }
 
@@ -4288,7 +5059,35 @@ function handleConsignmentAddAddressGet (section, req, res) {
   req.session.data.errorList = null
   req.session.data.errors = null
 
-  return renderConsignmentAddAddressPage(section, req, res)
+  // A UK address starts on the find an address page; this page is the form
+  // that follows it, with the chosen address filled in or empty for manual entry
+  if (
+    consignmentAddAddressUsesLookup(section.id) &&
+    !getPostcodeLookupAddressById(req.query.foundAddressId) &&
+    !isManualAddressRequest(req)
+  ) {
+    return res.redirect(`${section.path}/find-address`)
+  }
+
+  return renderConsignmentAddAddressPage(section, req, res, foundAddressLocals(req.query))
+}
+
+// What a UK address form opens with after the find an address page: the
+// chosen address filled in, or the empty fields when the user asked to enter
+// the address manually.
+function foundAddressLocals (query = {}) {
+  const found = getPostcodeLookupAddressById(query.foundAddressId)
+
+  if (found) {
+    return {
+      manualAddress: { ...found.manual, email: '', phone: '' },
+      selectedLookupAddressId: found.id,
+      addressLookup: found.label,
+      showManualAddress: true
+    }
+  }
+
+  return (query.manual === 'true' || query.manual === '1') ? { showManualAddress: true } : {}
 }
 
 function mergeManualAddressFromLookupAndBody (lookupManualAddress, body, options = {}) {
@@ -4331,6 +5130,12 @@ function handleConsignmentAddAddressPost (section, req, res) {
   const selectedAddressUses = parseConsignmentAddressUses(req.body.addressUses, section.id)
 
   setAddressBookConsignmentReturn(req.session.data, section.id)
+
+  const postcodeLookupLocals = getAddAddressPostcodeLookupLocals(req, showAddressLookup)
+
+  if (postcodeLookupLocals) {
+    return renderConsignmentAddAddressPage(section, req, res, postcodeLookupLocals)
+  }
 
   const addressValidation = validateAddressBookManualAddress(manualAddress)
 
@@ -4453,8 +5258,21 @@ function getArrivalDetailsContinuePath (sessionData) {
   return getNextJourneyPath('/arrival-details', sessionData)
 }
 
+const ARRIVAL_DATE_MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december']
+
 function parseArrivalDisplayDate (value) {
-  const trimmed = (value || '').trim()
+  let trimmed = (value || '').trim()
+
+  // Draft notifications opened from the dashboard store the date in words
+  // ("14 December 2026"). Read it as the same date in the picker's format.
+  const wordsMatch = trimmed.match(/^(\d{1,2}) ([A-Za-z]+) (\d{4})$/)
+  if (wordsMatch) {
+    const monthIndex = ARRIVAL_DATE_MONTH_NAMES.indexOf(wordsMatch[2].toLowerCase())
+    if (monthIndex !== -1) {
+      trimmed = `${Number(wordsMatch[1])}/${monthIndex + 1}/${wordsMatch[3]}`
+    }
+  }
+
   const match = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/)
 
   if (!match) {
@@ -4926,6 +5744,18 @@ function getReviewAnimalDetailsCommodityCodeAndNames (sessionData) {
     .join(', ')
 }
 
+// The species name on the review page. The updated versions show it as the
+// commodity and identification details pages do: the common name first where
+// there is one, and the Latin name as it is written in the data ("Gallus
+// gallus"). The older versions capitalise every word of the Latin name.
+function getReviewSpeciesLabel (match, sessionData) {
+  if (hasJourneyUpdates(sessionData) && match.species.label) {
+    return getIdentificationSpeciesLabel(match, sessionData)
+  }
+
+  return toTitleCaseLabel(match.species.label || match.species.commonName)
+}
+
 function getSelectedSpeciesLabelsForReview (sessionData) {
   return normalizeSelectedSpecies(sessionData.selectedSpecies)
     .map((speciesId) => {
@@ -4935,14 +5765,14 @@ function getSelectedSpeciesLabelsForReview (sessionData) {
         return null
       }
 
-      return toTitleCaseLabel(match.species.label || match.species.commonName)
+      return getReviewSpeciesLabel(match, sessionData)
     })
     .filter(Boolean)
     .join(', ')
 }
 
 function buildGerminalReviewIdentification (sessionData, speciesId, readOnly) {
-  const fields = getIdentifierFieldsForSpecies(speciesId)
+  const fields = getIdentifierFieldsForSpecies(speciesId, sessionData)
 
   if (!fields.length) {
     return null
@@ -4961,11 +5791,11 @@ function buildGerminalReviewIdentification (sessionData, speciesId, readOnly) {
 
 function buildReviewSpeciesSections (sessionData) {
   return normalizeSelectedSpecies(sessionData.selectedSpecies)
-    .filter((speciesId) => getIdentifierFieldsForSpecies(speciesId).length > 0)
+    .filter((speciesId) => getIdentifierFieldsForSpecies(speciesId, sessionData).length > 0)
     .map((speciesId, index) => {
       const match = getSpeciesMatch(speciesId)
       const speciesLabel = match
-        ? toTitleCaseLabel(match.species.label || match.species.commonName)
+        ? getReviewSpeciesLabel(match, sessionData)
         : 'Species'
       const panel = getSpeciesIdentificationState(sessionData, speciesId)
       let animalTable = null
@@ -4984,8 +5814,9 @@ function buildReviewSpeciesSections (sessionData) {
 
       return {
         id: `review-species-${index + 1}`,
+        speciesId,
         title: speciesLabel,
-        changeHref: getIdentifierFieldsForSpecies(speciesId).length
+        changeHref: getIdentifierFieldsForSpecies(speciesId, sessionData).length
           ? '/animal-identification-details'
           : '/consignment-details',
         rows: [],
@@ -5010,6 +5841,10 @@ function buildReviewCommoditySections (sessionData) {
         rows.push({
           key: GERMINAL_QUANTITY_LABEL,
           value: formatReviewValueOrNa(entry.numberOfPackages)
+        })
+        rows.push({
+          key: 'Number of packages',
+          value: formatReviewValueOrNa(entry.germinalPackages)
         })
       } else {
         rows.push({
@@ -5105,7 +5940,7 @@ function isSpeciesConsignmentComplete (sessionData, speciesId) {
 }
 
 function isSpeciesIdentifiersComplete (sessionData, speciesId) {
-  const fields = getIdentifierFieldsForSpecies(speciesId)
+  const fields = getIdentifierFieldsForSpecies(speciesId, sessionData)
 
   if (fields.length === 0) {
     return true
@@ -5460,11 +6295,11 @@ function getReviewNotificationViewModel (sessionData) {
     addresses: {
       rolesCard: {
         id: 'review-roles-and-addresses',
-        title: 'Roles and addresses',
+        title: 'Consignment addresses',
         changeHref: '/roles-and-addresses',
         rows: rolesRows,
         permanentAddressSection,
-        ...reviewCardErrorState(hasConsignmentAddressesComplete(sessionData), 'Roles and addresses')
+        ...reviewCardErrorState(hasConsignmentAddressesComplete(sessionData), 'Consignment addresses')
       }
     },
     contactAddress: {
@@ -5626,6 +6461,9 @@ function buildDesignRelease2CommodityCards (sessionData, speciesSections, readOn
       ? [{
         key: GERMINAL_QUANTITY_LABEL,
         value: formatReviewValueOrNa(entry.numberOfPackages)
+      }, {
+        key: 'Number of packages',
+        value: formatReviewValueOrNa(entry.germinalPackages)
       }]
       : [{
         key: 'Number of animals',
@@ -5643,10 +6481,12 @@ function buildDesignRelease2CommodityCards (sessionData, speciesSections, readOn
 
     const match = getSpeciesMatch(entry.speciesId)
     const speciesLabel = match
-      ? toTitleCaseLabel(match.species.label || match.species.commonName)
+      ? getReviewSpeciesLabel(match, sessionData)
       : entry.commonName
-    const speciesSection = speciesSections.find((section) => section.title === speciesLabel)
-    const requiresIdentifiers = getIdentifierFieldsForSpecies(entry.speciesId).length > 0
+    const speciesSection = speciesSections.find((section) => section.speciesId
+      ? section.speciesId === entry.speciesId
+      : section.title === speciesLabel)
+    const requiresIdentifiers = getIdentifierFieldsForSpecies(entry.speciesId, sessionData).length > 0
     const hasIdentifiers = hasAtLeastOneAnimalIdentifierForSpecies(sessionData, entry.speciesId)
     const identificationError = reviewVariant === 'action-required' && requiresIdentifiers && !hasIdentifiers
       ? {
@@ -5782,8 +6622,19 @@ function buildDesignRelease2ReviewPresentation (viewModel, sessionData, readOnly
       title: 'Additional details'
     }, readOnly)
     : null
+  // A template in the updated versions can leave addresses and the CPH number out, so a
+  // blank one reads "Not added" there.
+  const showBlankAddressesAsNotAdded = hasJourneyUpdates(sessionData) && isCreatingTemplateJourney(sessionData)
   const rolesCard = withDr2HeaderChange({
     ...viewModel.addresses.rolesCard,
+    ...(showBlankAddressesAsNotAdded
+      ? {
+          rows: (viewModel.addresses.rolesCard.rows || []).map((row) => ({
+            ...row,
+            value: row.value === 'Not applicable' ? TEMPLATE_BLANK_ADDRESS_TEXT : row.value
+          }))
+        }
+      : {}),
     title: 'Consignment addresses'
   }, readOnly)
   const contactAddressCard = withDr2HeaderChange({
@@ -5869,6 +6720,90 @@ function mapStatusTextToReviewVariant (statusText = '') {
   return 'draft'
 }
 
+// The updated versions work out the dates of their example dashboard notifications from
+// today's date, so each tab keeps to its own rule however long the prototype
+// has been running:
+//
+//   Past       arrived at least 2 weeks ago (the notification moves to the
+//              Past tab 2 weeks after its arrival date)
+//   Submitted  submitted in the last few days; arrives between 10 days ago
+//              and a few weeks from now, so never old enough for Past
+//   Draft      not submitted; arrives in the future
+//   Amend      already submitted and now being changed; arrives in the future
+//
+// Each list is days from today for the arrival date, used in turn.
+const TESTING3_DASHBOARD_ARRIVAL_DAY_OFFSETS = {
+  'submission-complete': [-15, -18, -22, -27, -33, -40, -48, -57, -67, -78],
+  submitted: [3, 9, -4, 16, -10, 24],
+  'action-required': [5, 12, -2, 19],
+  draft: [14, 21, 30, 42],
+  amend: [8, 17, 26]
+}
+
+function addDaysToDate (date, days) {
+  const next = startOfDay(date)
+
+  next.setDate(next.getDate() + days)
+
+  return next
+}
+
+function formatDocumentIssueDate (date) {
+  return `${String(date.getDate()).padStart(2, '0')}/${String(date.getMonth() + 1).padStart(2, '0')}/${date.getFullYear()}`
+}
+
+// The example dashboard notifications. Their position decides their reference,
+// so the shared ones keep their order and the Amend examples go after them.
+function getStaticDashboardNotifications (sessionData, referenceDate = new Date()) {
+  if (!hasJourneyUpdates(sessionData)) {
+    return dashboardData.notifications
+  }
+
+  const today = startOfDay(referenceDate)
+  const countByVariant = {}
+
+  return [...dashboardData.notifications, ...testing3DashboardAmendNotifications].map((notification) => {
+    const variant = notification.isAmend
+      ? 'amend'
+      : notification.reviewVariant || mapStatusTextToReviewVariant(notification.statusText)
+    const offsets = TESTING3_DASHBOARD_ARRIVAL_DAY_OFFSETS[variant]
+
+    if (!offsets) {
+      return notification
+    }
+
+    const position = countByVariant[variant] || 0
+    countByVariant[variant] = position + 1
+
+    // Past the end of the list, keep moving a week at a time in the same direction
+    const overflow = Math.max(0, position - (offsets.length - 1))
+    const direction = variant === 'submission-complete' ? -1 : 1
+    const arrivalOffset = offsets[Math.min(position, offsets.length - 1)] + (overflow * 7 * direction)
+    const arrival = addDaysToDate(today, arrivalOffset)
+
+    if (variant === 'draft') {
+      // Started a few days ago
+      return {
+        ...notification,
+        arrivalDate: formatDeclarationDate(arrival),
+        dateCreated: formatDeclarationDate(addDaysToDate(today, -3 - position)),
+        documentDateOfIssue: formatDocumentIssueDate(addDaysToDate(today, -5 - position))
+      }
+    }
+
+    // Submitted before it arrived, and never later than yesterday
+    const submittedOffset = Math.min(arrivalOffset - 4, -1 - (position % 5))
+    const submitted = addDaysToDate(today, submittedOffset)
+
+    return {
+      ...notification,
+      arrivalDate: formatDeclarationDate(arrival),
+      dateSubmitted: formatDeclarationDate(submitted),
+      documentDateOfIssue: formatDocumentIssueDate(addDaysToDate(submitted, -2))
+    }
+  })
+}
+
 function getDashboardNotificationMetadata (sessionData, reference) {
   const normalisedReference = String(reference || '').trim()
 
@@ -5906,7 +6841,7 @@ function getDashboardNotificationMetadata (sessionData, reference) {
     }
   }
 
-  const staticNotification = dashboardData.notifications
+  const staticNotification = getStaticDashboardNotifications(sessionData)
     .map((notification, index) => ({
       ...notification,
       reference: isTestingSessionData(sessionData)
@@ -5951,7 +6886,7 @@ function buildDr2ActionRequiredWarningText (conditionalItems = []) {
   return conditionalItems[0]
 }
 
-function buildDr2ReviewPageHeader (metadata = {}, reviewVariant = 'journey') {
+function buildDr2ReviewPageHeader (metadata = {}, reviewVariant = 'journey', sessionData = null) {
   const statusConfig = {
     draft: {
       text: 'Draft',
@@ -5971,11 +6906,26 @@ function buildDr2ReviewPageHeader (metadata = {}, reviewVariant = 'journey') {
     }
   }
   const status = statusConfig[reviewVariant] || statusConfig.draft
+  // Design release 2, Round 1 (Germinals) and Round 2 (Live animals) show the
+  // same status label and colour here as on the notification's dashboard card:
+  // "Draft" in grey, "Submitted" in blue, and "Past" in green once the
+  // notification is in the Past tab. What still needs doing on a submitted
+  // notification is said by the warning below the label, not the label.
+  const dashboardStatus = hasJourneyUpdates(sessionData)
+    ? ({
+        draft: { text: 'Draft', tagModifier: 'template' },
+        submitted: { text: 'Submitted', tagModifier: 'submitted' },
+        'action-required': { text: 'Submitted', tagModifier: 'submitted' },
+        'submission-complete': { text: 'Past', tagModifier: 'submission-complete' }
+      })[reviewVariant]
+    : null
 
   return {
     reference: metadata.reference,
-    statusText: metadata.statusText || status.text,
+    statusText: dashboardStatus ? dashboardStatus.text : (metadata.statusText || status.text),
     statusModifier: status.modifier,
+    // Colour of the status label. The "template" modifier is the grey one.
+    statusTagModifier: dashboardStatus ? dashboardStatus.tagModifier : status.modifier,
     dateLabel: reviewVariant === 'draft' ? 'Date created' : 'Date submitted',
     dateValue: reviewVariant === 'draft'
       ? (metadata.dateCreated || formatDeclarationDate())
@@ -6101,10 +7051,12 @@ function loadNotificationIntoTemplateSession (sessionData, sourceSnapshot, backL
     '_isTesting2Version',
     '_isTesting3Version',
     '_isTesting4Version',
+    '_isEntryVersion',
     '_testing',
     '_testing2',
     '_testing3',
     '_testing4',
+    '_entry',
     'addressBookAddedAddresses',
     'amendingFrom',
     'amendOriginalSnapshot',
@@ -6172,10 +7124,12 @@ function loadDraftSnapshotIntoSession (sessionData, snapshot) {
     '_isTesting2Version',
     '_isTesting3Version',
     '_isTesting4Version',
+    '_isEntryVersion',
     '_designRelease21',
     '_testing2',
     '_testing3',
     '_testing4',
+    '_entry',
     'deletedNotificationReferences',
     'draftNotifications',
     'submittedNotifications',
@@ -6227,7 +7181,7 @@ function resolveDesignRelease2ReviewPageOptions (req, options = {}) {
       showActions: false,
       reviewVariant,
       backLink: dashboardBackLink,
-      pageHeader: buildDr2ReviewPageHeader(metadata, reviewVariant)
+      pageHeader: buildDr2ReviewPageHeader(metadata, reviewVariant, req.session.data)
     }
   }
 
@@ -6260,7 +7214,7 @@ function resolveDesignRelease2ReviewPageOptions (req, options = {}) {
         amendHref: `/notifications/amend?reference=${encodeURIComponent(reference)}`,
         makeTemplateHref: `/notifications/make-template?reference=${encodeURIComponent(reference)}`,
         deleteHref: `/notifications/delete?reference=${encodeURIComponent(reference)}`
-      }, reviewVariant)
+      }, reviewVariant, req.session.data)
     }
   }
 
@@ -6310,6 +7264,10 @@ function renderReviewNotificationPage (req, res, options = {}) {
   // Dashboard snapshots are shared between versions, so carry the version over
   if (isTesting4SessionData(req.session.data)) {
     sessionData = { ...sessionData, _isTesting4Version: true }
+  }
+
+  if (req.session.data._isEntryVersion) {
+    sessionData = { ...sessionData, _isEntryVersion: true }
   }
 
   if (isTesting3SessionData(req.session.data)) {
@@ -6862,9 +7820,12 @@ function getNotificationHubViewModel (sessionData) {
   const statusComplete = { text: 'Complete', class: 'govuk-tag--green' }
   const statusTodo = { text: 'To do', class: 'govuk-tag--blue' }
   const totalAnimals = getTotalAnimalCount(sessionData)
-  const totalPackages = getTotalPackageCount(sessionData)
-  const totalNetWeight = getTotalNetWeight(sessionData)
   const showGerminalSummary = hasGerminalProductsOnly(sessionData)
+  // Germinal products count the "Number of packages" answers, not the quantity
+  const totalPackages = showGerminalSummary
+    ? getTotalGerminalPackageCount(sessionData)
+    : getTotalPackageCount(sessionData)
+  const totalNetWeight = getTotalNetWeight(sessionData)
   const isCreatingTemplate = isCreatingTemplateJourney(sessionData)
   const skipShipmentFields = isDesignRelease21TemplateCreate(sessionData)
 
@@ -6898,6 +7859,8 @@ function getNotificationHubViewModel (sessionData) {
     showGerminalSummary,
     animalCountDisplay: totalAnimals > 0 ? String(totalAnimals) : '0',
     packagesDisplay: totalPackages > 0 ? String(totalPackages) : '0',
+    // Germinal products: the total of the "Quantity (unit/pieces)" answers
+    quantityDisplay: getTotalPackageCount(sessionData) > 0 ? String(getTotalPackageCount(sessionData)) : '0',
     netWeightDisplay: formatNetWeightDisplay(totalNetWeight),
     tasklistHeading: isCreatingTemplate ? 'Template tasklist' : 'Notification tasklist',
     sections: [
@@ -6979,10 +7942,11 @@ function getNotificationHubViewModel (sessionData) {
             ]
           }]),
       {
-        title: skipShipmentFields ? '4. Consignment parties' : '5. Consignment parties',
+        // Named to match the page it opens: caption "Addresses", heading "Consignment addresses"
+        title: skipShipmentFields ? '4. Addresses' : '5. Addresses',
         items: [
           {
-            text: 'Roles and addresses',
+            text: 'Consignment addresses',
             href: '/roles-and-addresses?from=hub',
             hint: 'Consignor or Exporter, Consignee, Importer and Place of Destination',
             status: hasConsignmentAddressesComplete(sessionData) ? statusComplete : statusTodo
@@ -7014,8 +7978,14 @@ function renderNotificationHubPage (req, res) {
   })
 }
 
-function buildDashboardPageHref (page, sort, tab, dashboardPath = '/', search = '') {
+function buildDashboardPageHref (page, sort, tab, dashboardPath = '/', search = '', extraParams = {}) {
   const params = new URLSearchParams()
+
+  Object.keys(extraParams || {}).forEach((key) => {
+    if (extraParams[key]) {
+      params.set(key, extraParams[key])
+    }
+  })
 
   if (tab && tab !== 'in-progress') {
     params.set('tab', tab)
@@ -7273,7 +8243,7 @@ function buildDashboardActionsDelayFilterItems (actionNotifications, selectedFil
   }))
 }
 
-function buildDashboardPagination (currentPage, totalPages, sort, tab, dashboardPath = '/', search = '') {
+function buildDashboardPagination (currentPage, totalPages, sort, tab, dashboardPath = '/', search = '', extraParams = {}) {
   if (totalPages <= 1) {
     return {
       items: null,
@@ -7287,7 +8257,7 @@ function buildDashboardPagination (currentPage, totalPages, sort, tab, dashboard
   for (let page = 1; page <= totalPages; page++) {
     items.push({
       number: String(page),
-      href: buildDashboardPageHref(page, sort, tab, dashboardPath, search),
+      href: buildDashboardPageHref(page, sort, tab, dashboardPath, search, extraParams),
       current: page === currentPage
     })
   }
@@ -7296,13 +8266,13 @@ function buildDashboardPagination (currentPage, totalPages, sort, tab, dashboard
     items,
     next: currentPage < totalPages
       ? {
-          href: buildDashboardPageHref(currentPage + 1, sort, tab, dashboardPath, search),
+          href: buildDashboardPageHref(currentPage + 1, sort, tab, dashboardPath, search, extraParams),
           text: 'Next'
         }
       : null,
     previous: currentPage > 1
       ? {
-          href: buildDashboardPageHref(currentPage - 1, sort, tab, dashboardPath, search),
+          href: buildDashboardPageHref(currentPage - 1, sort, tab, dashboardPath, search, extraParams),
           text: 'Previous'
         }
       : null
@@ -7348,10 +8318,12 @@ function getComparableNotificationSnapshot (sessionData) {
     '_isTesting2Version',
     '_isTesting3Version',
     '_isTesting4Version',
+    '_isEntryVersion',
     '_testing',
     '_testing2',
     '_testing3',
     '_testing4',
+    '_entry',
     'addressBookAddedAddresses',
     'amendingFrom',
     'amendOriginalSnapshot',
@@ -7491,6 +8463,10 @@ function isDesignRelease2SessionData (sessionData) {
 function getDesignReleaseBasePath (sessionData = {}) {
   if (sessionData._isTesting2Version) {
     return '/testing2'
+  }
+
+  if (sessionData._isEntryVersion) {
+    return '/entry'
   }
 
   if (sessionData._isTesting4Version) {
@@ -7800,6 +8776,14 @@ function enrichDesignRelease2Notification (notification, index, sessionData = {}
       style: 'action-required'
     }
     errorMessage = getDashboardActionRequiredErrorMessage(notification, sessionData)
+  } else if (reviewVariant === 'draft' && notification.isAmend) {
+    // A submitted notification that is being amended (the Amend examples)
+    statusDisplay = {
+      type: 'tag',
+      text: 'Amend',
+      govukTag: true,
+      govukTagClasses: 'govuk-tag--yellow'
+    }
   } else if (reviewVariant === 'draft') {
     statusDisplay = {
       type: 'tag',
@@ -8060,7 +9044,7 @@ function getDashboardNotificationList (sessionData = {}) {
   const draftReferences = new Set(drafts.map((notification) => notification.reference))
   const submittedReferences = new Set(submitted.map((notification) => notification.reference))
   const deletedReferences = new Set(sessionData.deletedNotificationReferences || [])
-  const staticNotifications = dashboardData.notifications
+  const staticNotifications = getStaticDashboardNotifications(sessionData)
     .map((notification, index) => {
       if (isTestingSessionData(sessionData)) {
         return enrichTestingNotification(notification, index + submitted.length)
@@ -8071,9 +9055,11 @@ function getDashboardNotificationList (sessionData = {}) {
         ...notification,
         reference,
         statusModifier: notification.reviewVariant || mapStatusTextToReviewVariant(notification.statusText),
-        viewHref: isDesignRelease2SessionData(sessionData)
-          ? buildDashboardNotificationViewHref(sessionData, { reference })
-          : notification.viewHref,
+        viewHref: notification.isAmend
+          ? `${getDashboardBackLink(sessionData)}/notifications/amend?reference=${encodeURIComponent(reference)}&resume=1`
+          : isDesignRelease2SessionData(sessionData)
+            ? buildDashboardNotificationViewHref(sessionData, { reference })
+            : notification.viewHref,
         copyHref: isDesignRelease2SessionData(sessionData)
           ? buildDashboardNotificationCopyHref({ reference })
           : null,
@@ -8136,14 +9122,22 @@ function getAllDashboardTemplates (sessionData = {}) {
   const savedTemplates = getSavedTemplates(sessionData).filter((template) => !deletedIds.has(template.id))
   const savedIds = new Set(savedTemplates.map((template) => template.id))
 
-  // Round 2 prototypes start as if the user has not created any templates yet
+  const isAvailable = (template) => !deletedIds.has(template.id) && !savedIds.has(template.id)
+
+  // Round 1 (Germinals), at /testing4, and Round 2 (Live animals), at
+  // /testing3, have no example templates. They start as if the user has not
+  // created any yet, and show only the ones saved in the session.
   if (isRound2TestingSessionData(sessionData)) {
     return savedTemplates
   }
 
+  // Design release 2 shows its original templates and both sets of examples
   return [
     ...savedTemplates,
-    ...dashboardTemplates.filter((template) => !deletedIds.has(template.id) && !savedIds.has(template.id))
+    ...dashboardTemplates.filter(isAvailable),
+    ...(hasJourneyUpdates(sessionData)
+      ? [...testing3DashboardTemplates, ...germinalDashboardTemplates].filter(isAvailable)
+      : [])
   ]
 }
 
@@ -8184,6 +9178,30 @@ function buildTemplatePlaceFromSessionAddress (address) {
   }
 }
 
+// The consignment addresses a template keeps, by session key prefix. The updated
+// versions save each one separately so any of them can be left blank.
+const TEMPLATE_BLANK_ADDRESS_TEXT = 'Not added'
+
+const TEMPLATE_ADDRESS_SECTION_KEYS = [
+  'placeOfOrigin',
+  'consignor',
+  'consignee',
+  'importer',
+  'placeOfDestination'
+]
+
+function buildTemplateAddressesFromSession (sessionData) {
+  const addresses = {}
+
+  TEMPLATE_ADDRESS_SECTION_KEYS.forEach((sectionKey) => {
+    const place = buildTemplatePlaceFromSessionAddress(sessionData[`${sectionKey}Address`])
+
+    addresses[sectionKey] = place.name ? place : null
+  })
+
+  return addresses
+}
+
 function buildTemplateFromSession (sessionData) {
   const title = String(sessionData.templateName || '').trim() || 'Untitled template'
   const commodityLabel = getReviewAnimalDetailsCommonNames(sessionData) || 'Not applicable'
@@ -8194,12 +9212,13 @@ function buildTemplateFromSession (sessionData) {
       ? getContactAddressById(sessionData.contactAddressId, sessionData)
       : null
   )
+  const blankAddressText = hasJourneyUpdates(sessionData) ? TEMPLATE_BLANK_ADDRESS_TEXT : 'Not applicable'
   const consigneeName = sessionData.consigneeAddress && sessionData.consigneeAddress.name
     ? sessionData.consigneeAddress.name
-    : 'Not applicable'
+    : blankAddressText
   const consignorName = sessionData.consignorAddress && sessionData.consignorAddress.name
     ? sessionData.consignorAddress.name
-    : 'Not applicable'
+    : blankAddressText
   const totalAnimals = getTotalAnimalCount(sessionData)
   const totalPackages = getTotalPackageCount(sessionData)
   const transporter = sessionData.transporter || null
@@ -8236,6 +9255,7 @@ function buildTemplateFromSession (sessionData) {
         : [],
       numberOfAnimalsBySpecies: sessionData.numberOfAnimals || {},
       numberOfPackagesBySpecies: sessionData.numberOfPackages || {},
+      germinalPackagesBySpecies: sessionData.germinalPackages || {},
       netWeight: sessionData.netWeight || {},
       packageType: sessionData.packageType || {},
       animalIdentifiers: Object.keys(animalIdentifiers).length
@@ -8260,6 +9280,9 @@ function buildTemplateFromSession (sessionData) {
       placeOfOrigin,
       contactAddress: contactAddress.name ? contactAddress : placeOfOrigin,
       useSameAddressForParties: true,
+      ...(hasJourneyUpdates(sessionData)
+        ? { addresses: buildTemplateAddressesFromSession(sessionData) }
+        : {}),
       cphNumber: sessionData.cphNumber || null
     }
   }
@@ -8283,7 +9306,7 @@ function generateTesting3NotificationReference (
 ) {
   const existing = new Set([
     String(sessionData.notificationReference || '').trim(),
-    ...((dashboardData.notifications || []).map((notification, index) =>
+    ...(getStaticDashboardNotifications(sessionData).map((notification, index) =>
       toTesting3DashboardReference(notification.reference, index)
     )),
     ...((sessionData.draftNotifications || []).map((notification) =>
@@ -8314,7 +9337,7 @@ function generateDesignReleaseNotificationReference (sessionData = {}) {
   const existing = new Set([
     DESIGN_RELEASE_NOTIFICATION_REFERENCE,
     String(sessionData.notificationReference || '').trim(),
-    ...((dashboardData.notifications || []).map((notification) =>
+    ...(getStaticDashboardNotifications(sessionData).map((notification) =>
       String(notification.reference || '').trim()
     )),
     ...((sessionData.draftNotifications || []).map((notification) =>
@@ -8536,6 +9559,10 @@ function seedNotificationSessionFromTemplate (sessionData, template) {
     sessionData.numberOfPackages = { ...review.numberOfPackagesBySpecies }
   }
 
+  if (review.germinalPackagesBySpecies && typeof review.germinalPackagesBySpecies === 'object') {
+    sessionData.germinalPackages = { ...review.germinalPackagesBySpecies }
+  }
+
   if (review.netWeight && typeof review.netWeight === 'object') {
     sessionData.netWeight = { ...review.netWeight }
   }
@@ -8568,14 +9595,20 @@ function seedNotificationSessionFromTemplate (sessionData, template) {
     sessionData.unweanedAnimals = null
   }
 
-  if (address) {
-    const addressSections = [
-      'placeOfOrigin',
-      'consignor',
-      'consignee',
-      'importer',
-      'placeOfDestination'
-    ]
+  if (review.addresses && typeof review.addresses === 'object') {
+    // Saved address by address: one left out of the template stays blank.
+    TEMPLATE_ADDRESS_SECTION_KEYS.forEach((sectionKey) => {
+      const sectionAddress = buildSessionAddressFromTemplatePlace(review.addresses[sectionKey])
+
+      if (!sectionAddress) {
+        return
+      }
+
+      sessionData[`${sectionKey}Address`] = sectionAddress
+      sessionData[`${sectionKey}AddressId`] = `template-${template.id}-${sectionKey}`
+    })
+  } else if (address) {
+    const addressSections = TEMPLATE_ADDRESS_SECTION_KEYS
 
     addressSections.forEach((sectionKey) => {
       sessionData[`${sectionKey}Address`] = {
@@ -8642,6 +9675,7 @@ function buildTemplateSessionFromReview (review = {}) {
     commoditySelections: Array.isArray(review.commoditySelections) ? review.commoditySelections : [],
     numberOfAnimals: review.numberOfAnimalsBySpecies || {},
     numberOfPackages: review.numberOfPackagesBySpecies || {},
+    germinalPackages: review.germinalPackagesBySpecies || {},
     netWeight: review.netWeight || {},
     packageType: review.packageType || {},
     animalIdentifiers: review.animalIdentifiers || {},
@@ -8783,6 +9817,7 @@ function buildTemplateReviewSessionData (template, requestSession = {}) {
     _isTesting2Version: requestSession._isTesting2Version,
     _isTesting3Version: requestSession._isTesting3Version,
     _isTesting4Version: requestSession._isTesting4Version,
+    _isEntryVersion: requestSession._isEntryVersion,
     isCreatingTemplate: true
   }
 
@@ -8945,10 +9980,31 @@ function buildTemplateReviewViewModel (template, basePath = '/design-release-2.1
   }
 }
 
-function getDashboardTemplatesViewModel (query = {}, sessionData = {}) {
+// `options.entryType` limits the list to one notification type, for the
+// "Sign-in to dashboard" version
+function templateMatchesEntryType (template, entryType) {
+  const isGerminal = String(template.categoryLabel || '').toLowerCase().includes('germinal')
+
+  if (entryType === 'germinal-products') {
+    return isGerminal
+  }
+
+  if (entryType === 'live-animals') {
+    return !isGerminal
+  }
+
+  // Types with no journey yet have no templates
+  return false
+}
+
+function getDashboardTemplatesViewModel (query = {}, sessionData = {}, options = {}) {
   const sort = (query.sort || '').trim()
   const basePath = getDesignReleaseBasePath(sessionData) || '/design-release-2.1'
-  const templates = getAllDashboardTemplates(sessionData).map((template) => ({
+  const allTemplates = getAllDashboardTemplates(sessionData)
+  const templates = (options.entryType
+    ? allTemplates.filter((template) => templateMatchesEntryType(template, options.entryType))
+    : allTemplates
+  ).map((template) => ({
     categoryLabel: template.categoryLabel,
     title: template.title,
     commodityLabel: template.commodityLabel,
@@ -9205,6 +10261,20 @@ function buildDashboardStatusFilterItems (selectedValue = '', options = {}) {
     { value: '', text: 'Select one', selected: !selectedValue }
   ]
 
+  // Where the dashboard uses Draft, Amend, Submitted and Past labels, the
+  // filter offers exactly those statuses
+  if (options.matchCardLabels) {
+    items[0].text = 'All statuses'
+    items.push(
+      { value: 'draft', text: 'Draft', selected: selectedValue === 'draft' },
+      { value: 'amend', text: 'Amend', selected: selectedValue === 'amend' },
+      { value: 'submitted', text: 'Submitted', selected: selectedValue === 'submitted' },
+      { value: 'past', text: 'Past', selected: selectedValue === 'past' }
+    )
+
+    return items
+  }
+
   if (!options.hideDraft) {
     items.push({ value: 'draft', text: 'Draft', selected: selectedValue === 'draft' })
   }
@@ -9212,7 +10282,8 @@ function buildDashboardStatusFilterItems (selectedValue = '', options = {}) {
   items.push(
     { value: 'action-required', text: 'Action required', selected: selectedValue === 'action-required' },
     { value: 'submitted', text: 'Submitted', selected: selectedValue === 'submitted' },
-    { value: 'completed', text: 'Completed', selected: selectedValue === 'completed' }
+    // Called "Past" where the dashboard tab and status label are called Past
+    { value: 'completed', text: options.usePastLabel ? 'Past' : 'Completed', selected: selectedValue === 'completed' }
   )
 
   return items
@@ -9234,8 +10305,25 @@ function getDashboardViewModel (sessionData = {}, query = {}) {
     typeFilter = ''
   }
 
-  if (isDr21 && statusFilter === 'draft') {
+  if (isDr21 && statusFilter === 'completed') {
+    statusFilter = 'past'
+  }
+
+  if (isDr21 && !['draft', 'amend', 'submitted', 'past'].includes(statusFilter)) {
     statusFilter = ''
+  }
+
+  // "Only show notifications that need action" checkbox
+  const needsActionFilter = isDr21 && String(query.needsAction || '').trim() === '1'
+  const filtersActive = Boolean(statusFilter || needsActionFilter) && isDr21
+  const filterParams = {}
+
+  if (isDr21 && statusFilter) {
+    filterParams.status = statusFilter
+  }
+
+  if (needsActionFilter) {
+    filterParams.needsAction = '1'
   }
   const requestedPage = Math.max(1, Number(query.page) || 1)
   const pageSize = dashboardData.pageSize
@@ -9269,8 +10357,36 @@ function getDashboardViewModel (sessionData = {}, query = {}) {
     : activeTab === 'completed'
       ? completedNotifications
       : inProgressNotifications
-  const visibleNotifications = activeSearch
-    ? [...inProgressNotifications, ...draftNotifications, ...completedNotifications]
+  const matchesStatusFilter = (notification) => {
+    if (!filtersActive) {
+      return true
+    }
+
+    if (needsActionFilter && notification.reviewVariant !== 'action-required') {
+      return false
+    }
+
+    if (statusFilter === 'draft') {
+      return notification.reviewVariant === 'draft' && !notification.isAmend
+    }
+
+    if (statusFilter === 'amend') {
+      return notification.reviewVariant === 'draft' && Boolean(notification.isAmend)
+    }
+
+    if (statusFilter === 'submitted') {
+      return notification.reviewVariant === 'submitted' || notification.reviewVariant === 'action-required'
+    }
+
+    if (statusFilter === 'past') {
+      return notification.reviewVariant === 'submission-complete'
+    }
+
+    return true
+  }
+  // Search and the status filters look across every tab
+  const visibleNotifications = (activeSearch || filtersActive)
+    ? [...inProgressNotifications, ...draftNotifications, ...completedNotifications].filter(matchesStatusFilter)
     : tabNotifications
   const totalCount = visibleNotifications.length
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize))
@@ -9282,7 +10398,9 @@ function getDashboardViewModel (sessionData = {}, query = {}) {
       return notification
     }
 
-    if (activeTab === 'in-progress') {
+    // The label follows the notification, not the tab, so search results that
+    // mix tabs are labelled correctly too.
+    if (notification.reviewVariant === 'submitted' || notification.reviewVariant === 'action-required') {
       return {
         ...notification,
         statusDisplay: {
@@ -9293,12 +10411,12 @@ function getDashboardViewModel (sessionData = {}, query = {}) {
       }
     }
 
-    if (activeTab === 'completed') {
+    if (notification.reviewVariant === 'submission-complete') {
       return {
         ...notification,
         statusDisplay: {
           type: 'tag',
-          text: 'Submitted',
+          text: 'Past',
           govukTag: true,
           govukTagClasses: 'govuk-tag--green'
         }
@@ -9308,13 +10426,23 @@ function getDashboardViewModel (sessionData = {}, query = {}) {
     return notification
   })
   const dashboardListPath = getDashboardListPath(sessionData, category)
-  const dashboardPageHeading = (
+  const categoryHeading = DASHBOARD_CATEGORIES[category] && DASHBOARD_CATEGORIES[category].heading
+  // Round 2 (Live animals) and Round 1 (Germinals) head their dashboards
+  // "Your import notifications", with the category as the heading of the list
+  // below. Design release 2 and the Sign-in to dashboard version use the
+  // import type as the H1, with "Notifications" heading the list.
+  const usesYourImportNotificationsHeading = (
     (sessionData._isTesting3Version && category === 'live-animals') ||
     (sessionData._isTesting4Version && category === 'germinal-products')
   )
+  const dashboardPageHeading = usesYourImportNotificationsHeading
     ? 'Your import notifications'
-    : (DASHBOARD_CATEGORIES[category] && DASHBOARD_CATEGORIES[category].heading) ||
-      'Live animals and germinal products'
+    : categoryHeading || 'Live animals and germinal products'
+  const dashboardSectionHeading = (
+    isDesignRelease21OnlySessionData(sessionData) && categoryHeading
+  )
+    ? 'Notifications'
+    : categoryHeading || 'Notifications'
   const actionsHref = category ? `/actions?category=${encodeURIComponent(category)}` : '/actions'
   const changesHref = category ? `/changes?category=${encodeURIComponent(category)}` : '/changes'
 
@@ -9342,14 +10470,16 @@ function getDashboardViewModel (sessionData = {}, query = {}) {
     ],
     notificationSectionHeading: activeSearch
       ? 'Search results'
-      : activeTab === 'drafts'
+      : filtersActive
+        ? 'Filtered results'
+        : activeTab === 'drafts'
         ? 'Draft notifications'
         : activeTab === 'completed'
           ? (isDr21 ? 'Past notifications' : 'Completed notifications')
           : (isDr21 ? 'Submitted notifications' : 'Notifications in progress'),
-    notificationSectionDescription: isDr21 && !activeSearch
+    notificationSectionDescription: isDr21 && !activeSearch && !filtersActive
       ? (activeTab === 'drafts'
-        ? 'Notifications you have started but not submitted.'
+        ? 'Notifications you have started but not submitted, and notifications that are being amended.'
         : activeTab === 'completed'
           ? 'Notifications that have been processed. They move here 2 weeks after the commodity arrival date.'
           : 'Notifications you have submitted. You can still change them and add documents.')
@@ -9401,8 +10531,12 @@ function getDashboardViewModel (sessionData = {}, query = {}) {
       ? buildDashboardTypeFilterItems(typeFilter, { hidePlants: isDr21 })
       : null,
     statusFilter,
-    statusFilterItems: isDr2 ? buildDashboardStatusFilterItems(statusFilter, { hideDraft: isDr21 }) : null,
-    additionalFiltersOpen: isDr2 && Boolean(dateRange || startDate || endDate || typeFilter || statusFilter),
+    statusFilterItems: isDr2 ? buildDashboardStatusFilterItems(statusFilter, { matchCardLabels: isDr21 }) : null,
+    needsActionFilter,
+    filtersActive,
+    filterResultCount: totalCount,
+    clearFiltersHref: buildDashboardPageHref(1, sort, activeTab, dashboardListPath, activeSearch),
+    additionalFiltersOpen: isDr2 && Boolean(dateRange || startDate || endDate || typeFilter || statusFilter || needsActionFilter),
     notifications,
     sort,
     sortItems: buildDashboardSortItems(sort, { testing: isTesting }),
@@ -9410,10 +10544,11 @@ function getDashboardViewModel (sessionData = {}, query = {}) {
     searchResultCount: totalCount,
     clearSearchHref: buildDashboardPageHref(1, sort, activeTab, dashboardListPath),
     resultsText: buildDashboardResultsText(startIndex + 1, endIndex, totalCount, { testing: isTesting }),
-    pagination: buildDashboardPagination(currentPage, totalPages, sort, activeTab, dashboardListPath, activeSearch),
+    pagination: buildDashboardPagination(currentPage, totalPages, sort, activeTab, dashboardListPath, activeSearch, filterParams),
     currentPage,
     dashboardListPath,
     dashboardPageHeading,
+    dashboardSectionHeading,
     dashboardCategory: category,
     actionsHref,
     changesHref,
@@ -9494,12 +10629,61 @@ function renderDashboardTemplatesPage (req, res) {
   return res.render('dashboard-templates', {
     serviceNavActive: 'templates',
     successMessage,
-    ...getDashboardTemplatesViewModel(req.query, req.session.data)
+    ...getDashboardTemplatesViewModel(req.query, req.session.data, {
+      entryType: res.locals.isEntryVersion ? res.locals.entryType : null
+    })
   })
 }
 
 function isCreatingTemplateJourney (sessionData) {
   return Boolean(sessionData && sessionData.isCreatingTemplate)
+}
+
+// The updated versions let any answer be left blank or cleared while a template is
+// created or edited. An answer that has been entered must still be valid.
+// Full validation is back once the template is used to start a notification,
+// because that is a normal notification journey.
+function allowsBlankJourneyAnswers (sessionData) {
+  return hasJourneyUpdates(sessionData) && isCreatingTemplateJourney(sessionData)
+}
+
+// Returns a page's validation result. In a template in the updated versions it keeps only
+// the errors for answers that were entered: `submittedValues` maps an error
+// key to the value the user gave, and an error is dropped when that value is
+// blank or not listed.
+function applyJourneyValidation (sessionData, validation, submittedValues = {}) {
+  if (!allowsBlankJourneyAnswers(sessionData)) {
+    return validation
+  }
+
+  const errors = {}
+
+  Object.keys(validation.errors || {}).forEach((key) => {
+    const value = submittedValues[key]
+
+    if (value != null && String(value).trim() !== '') {
+      errors[key] = validation.errors[key]
+    }
+  })
+
+  const keptTexts = new Set(Object.values(errors).map((error) => error.text))
+
+  return {
+    ...validation,
+    errors,
+    errorList: (validation.errorList || []).filter((item) => keptTexts.has(item.text))
+  }
+}
+
+// Error keys are "<prefix>-<speciesId>", so the values are keyed the same way.
+function keyValuesBySpecies (prefix, valuesBySpecies = {}) {
+  const keyed = {}
+
+  Object.keys(valuesBySpecies).forEach((speciesId) => {
+    keyed[`${prefix}-${speciesId}`] = valuesBySpecies[speciesId]
+  })
+
+  return keyed
 }
 
 function isDesignRelease21TemplateCreate (sessionData) {
@@ -10107,10 +11291,27 @@ function renderAddressBookViewPage (req, res) {
     return res.redirect(backLink)
   }
 
+  const addressBookEntry = hasJourneyUpdates(req.session.data)
+    ? findAddressBookEntry(req.params.addressId, req.session.data)
+    : null
+  const useLabels = addressBookEntry ? getAddressBookEntryUseLabels(addressBookEntry).filter(Boolean) : []
+
+  if (useLabels.length) {
+    viewModel.summaryRows = [
+      ...viewModel.summaryRows,
+      {
+        key: { text: 'Address can be used for' },
+        value: { html: useLabels.map(escapeHtml).join('<br>') }
+      }
+    ]
+  }
+
   return res.render('address-book-view', {
     ...viewModel,
     showAddressBookOnlyNotice: isDesignRelease21SessionData(req.session.data) &&
-      cameFromNotificationAddressSelection(req.query.return, addressBookBasePath)
+      cameFromNotificationAddressSelection(req.query.return, addressBookBasePath) &&
+      // In the transporter redesign, transporters are changed from their own list
+      !(isTransporterTypeFlow(req, res) && String(req.query.return || '').startsWith('/transporter'))
   })
 }
 
@@ -10221,6 +11422,8 @@ function renderAddressBookEditPage (req, res, locals = {}) {
     showManualAddress: true,
     hideSearch: true,
     countryItems: buildAddressBookCountryItems(manualAddress.country),
+    addressUseOptions: hasJourneyUpdates(sessionData) ? getAddressBookEntryUseOptions(entry) : [],
+    selectedAddressUses: getAddressBookEntryUses(entry),
     data: sessionData,
     ...locals
   })
@@ -10650,6 +11853,38 @@ function getAddressBookAddCategoryOptions (isDesignRelease21) {
   }))
 }
 
+// The updated versions show what an address book entry can be used for, and let the
+// user change it when its category has more than one use (for example an
+// origin address can be a place of origin, a consignor, or both).
+const ADDRESS_BOOK_USE_ALIASES = {
+  'consignor-or-exporter': 'consignor',
+  exporter: 'consignor'
+}
+
+function getAddressBookEntryUses (entry) {
+  const uses = []
+
+  ;(entry.types && entry.types.length ? entry.types : [entry.type]).forEach((type) => {
+    const use = ADDRESS_BOOK_USE_ALIASES[type] || type
+
+    if (use && !uses.includes(use)) {
+      uses.push(use)
+    }
+  })
+
+  return uses
+}
+
+function getAddressBookEntryUseOptions (entry) {
+  const options = getAddressBookUsageOptions(entry.category)
+
+  return options.length > 1 ? options : []
+}
+
+function getAddressBookEntryUseLabels (entry) {
+  return getAddressBookEntryUses(entry).map((use) => getAddressBookAddressTypeLabel(use))
+}
+
 function getAddressBookUsageOptions (category) {
   return addressBookUsageOptionsByCategory[category] || []
 }
@@ -10707,21 +11942,34 @@ function renderAddressBookAddDetailsPage (req, res, locals = {}) {
   const category = sessionData.addressBookAddressCategory
   const addressBookBasePath = getAddressBookBasePath(res)
   const showAddressLookup = addressBookCategoryUsesLookup(category)
-  const manualAddress = locals.manualAddress || getAddressBookManualAddress(sessionData) || buildEmptyAddressBookManualAddress(showAddressLookup)
+  // "Enter address manually" and "Change" (postcode) start from an empty address
+  const startBlank = showAddressLookup && !locals.manualAddress &&
+    (isManualAddressRequest(req) || req.query.change === '1')
+  const manualAddress = locals.manualAddress ||
+    (startBlank ? null : getAddressBookManualAddress(sessionData)) ||
+    buildEmptyAddressBookManualAddress(showAddressLookup)
   const showManualAddress = locals.showManualAddress != null
     ? locals.showManualAddress
     : Boolean(
       showAddressLookup && (
         manualAddress.addressLine1 ||
         locals.selectedLookupAddressId ||
-        sessionData.addressBookLookupAddressId
+        (!startBlank && sessionData.addressBookLookupAddressId)
       )
     )
+  const lookupStep = getAddAddressLookupStep(req, showAddressLookup, showManualAddress, locals)
+
+  const selectedLookupAddressId = locals.selectedLookupAddressId != null
+    ? locals.selectedLookupAddressId
+    : sessionData.addressBookLookupAddressId || ''
 
   return res.render('consignment-add-address', {
     isAddressBookAdd: true,
     serviceNavActive: 'address-book',
-    backLink: `${addressBookBasePath}/add`,
+    backLink: showAddressLookup ? `${addressBookBasePath}/add/find-address` : `${addressBookBasePath}/add`,
+    lookupStep,
+    lookupPostcode: '',
+    lookupResultItems: [],
     cancelHref: addressBookBasePath,
     formAction: `${addressBookBasePath}/add/lookup`,
     showAddressLookup,
@@ -10741,19 +11989,19 @@ function renderAddressBookAddDetailsPage (req, res, locals = {}) {
         },
         ...buildAddressBookCountryItems(manualAddress.country)
       ],
-    lookupAddressesJson: JSON.stringify(getUkConsignmentLookupAddresses()),
+    lookupAddressesJson: JSON.stringify(getUkLookupAddressesFor(selectedLookupAddressId)),
     addressLookup: locals.addressLookup != null
       ? locals.addressLookup
       : sessionData.addressBookLookup || '',
-    selectedLookupAddressId: locals.selectedLookupAddressId != null
-      ? locals.selectedLookupAddressId
-      : sessionData.addressBookLookupAddressId || '',
+    selectedLookupAddressId: startBlank ? '' : selectedLookupAddressId,
     addressUseGroups: getAddressBookAddressUseGroupsForCategory(category),
     selectedAddressUses: locals.selectedAddressUses != null
       ? locals.selectedAddressUses
       : (sessionData.addressBookAddressUses || []),
     data: sessionData,
-    ...locals
+    ...locals,
+    lookupStep,
+    showManualAddress: showAddressLookup ? lookupStep === 'details' : showManualAddress
   })
 }
 
@@ -10771,6 +12019,12 @@ function handleAddressBookAddDetailsPost (req, res) {
   )
   const selectedAddressUses = parseAddressBookUses(req.body.addressUses, category)
   const firstUseOption = getAddressBookUsageOptions(category)[0]
+  const postcodeLookupLocals = getAddAddressPostcodeLookupLocals(req, showAddressLookup)
+
+  if (postcodeLookupLocals) {
+    return renderAddressBookAddDetailsPage(req, res, postcodeLookupLocals)
+  }
+
   const addressValidation = validateAddressBookManualAddress(manualAddress)
   const renderWithErrors = (extraLocals = {}) => renderAddressBookAddDetailsPage(req, res, {
     manualAddress: addressValidation.value,
@@ -11012,7 +12266,8 @@ function getManualAddressFromLookup (addressId) {
     return null
   }
 
-  const lookupAddress = addressBookLookupAddresses.getAddressById(addressId)
+  const lookupAddress = addressBookLookupAddresses.getAddressById(addressId) ||
+    getPostcodeLookupAddressById(addressId)
 
   return lookupAddress ? lookupAddress.manual : null
 }
@@ -11251,6 +12506,7 @@ function renderWhatAreYouImportingPage (req, res, locals = {}) {
     fromTemplateReview,
     notificationReference: sessionData.notificationReference || PROTOTYPE_NOTIFICATION_REFERENCE,
     commoditiesSearchJson: JSON.stringify(getCommoditySearchData(getSearchCommodities(sessionData))),
+    commonNamesUrl: getSearchCommonNamesUrl(sessionData),
     commoditySelectionsJson: JSON.stringify(getInitialCommoditySelections(sessionData)),
     commoditySearchHint: getCommoditySearchHint(sessionData),
     data: sessionData,
@@ -11531,6 +12787,14 @@ function ensureUploadedDocuments (sessionData) {
     sessionData.uploadedDocuments = []
   }
 
+  // Draft notifications opened from the dashboard come with documents that
+  // have no id, which broke their Remove links. Give each one an id.
+  sessionData.uploadedDocuments.forEach((document, index) => {
+    if (document && !document.id) {
+      document.id = `saved-document-${index + 1}`
+    }
+  })
+
   return sessionData.uploadedDocuments
 }
 
@@ -11722,16 +12986,70 @@ function renderUploadDocumentsPage (req, res, locals = {}) {
   })
 }
 
+// The "Sign-in to dashboard" version remembers which notification type the
+// user chose in a cookie, not in its saved data, because that data is cleared
+// and replaced as notifications are started, opened and copied.
+// (Registered as get and post routes, not router.use or router.all, so each
+// version's router copies it. Only the entry version acts on it.)
+function applyEntryType (req, res, next) {
+  if (res.locals.isEntryVersion) {
+    const type = readCookie(req, ENTRY_TYPE_COOKIE)
+
+    if (ENTRY_TYPES[type]) {
+      res.locals.entryType = type
+      res.locals.entryTypeName = ENTRY_TYPES[type].text
+    }
+  }
+
+  return next()
+}
+
+router.get('*', applyEntryType)
+router.post('*', applyEntryType)
+
+// While a template is being created in the updated versions, "Save and return"
+// goes to the Review your template page instead of the overview, so users can
+// see everything in the template and what still needs changing.
+// (Registered as a route, not router.use, so each version's router copies it.)
+router.post('*', (req, res, next) => {
+  if (
+    getJourneyFormAction(req) !== 'hub' ||
+    !req.session ||
+    !isDesignRelease21TemplateCreate(req.session.data || {}) ||
+    !hasJourneyUpdates(req.session.data || {})
+  ) {
+    return next()
+  }
+
+  const redirect = res.redirect.bind(res)
+
+  res.redirect = function redirectTemplateSaveToReview (statusOrUrl, maybeUrl) {
+    // The address may already carry the version prefix, such as /testing3
+    const swap = (url) => typeof url === 'string'
+      ? url.replace(/\/notification-hub$/, '/review-notification')
+      : url
+
+    if (typeof statusOrUrl === 'string') {
+      return redirect(swap(statusOrUrl))
+    }
+
+    return redirect(statusOrUrl, swap(maybeUrl))
+  }
+
+  return next()
+})
+
 router.get('/create-notification', (req, res) => {
   const isDr21 = isDesignRelease21SessionData(req.session.data)
-  // Testing 3 always asks what is being imported, even from a category dashboard
-  const isRound2 = isRound2TestingSessionData(req.session.data)
   const category = normaliseNotificationType(req.query.category)
 
   resetNotificationJourneySession(req.session.data)
   delete req.session.data.isCreatingTemplate
 
-  if (isDr21 && (!category || isRound2)) {
+  // From a live animals or germinal products dashboard the type is already
+  // known, so the "what are you importing" question is skipped. It is only
+  // asked when there is no category, such as from the overall dashboard.
+  if (isDr21 && !category) {
     return res.redirect('/notification-type')
   }
 
@@ -11822,11 +13140,11 @@ router.post('/origin-of-the-import', (req, res) => {
     req.session.data.regionOfOriginCode = null
   }
 
-  const validation = validateOriginOfImport({
+  const validation = applyJourneyValidation(req.session.data, validateOriginOfImport({
     countryOfOrigin,
     regionOfOriginRequired,
     regionOfOriginCodeSuffix
-  })
+  }))
 
   if (isJourneySoftSaveAction(getJourneyFormAction(req))) {
     req.session.data.errorList = null
@@ -11903,7 +13221,10 @@ router.post('/what-are-you-importing', (req, res) => {
     return res.redirect(getJourneySaveRedirect(getJourneyFormAction(req), '/notification-hub', req.session.data))
   }
 
-  const validation = validateCommoditySelection(selectedSpecies, commoditySelections)
+  const validation = applyJourneyValidation(
+    req.session.data,
+    validateCommoditySelection(selectedSpecies, commoditySelections)
+  )
 
   if (validation.errorList.length) {
     req.session.data.errorList = validation.errorList
@@ -11991,19 +13312,35 @@ router.post('/consignment-details', (req, res) => {
   const speciesIds = normalizeSelectedSpecies(req.session.data.selectedSpecies)
   const numberOfAnimals = parseNumberOfAnimals(req.body, speciesIds)
   const numberOfPackages = parseNumberOfPackages(req.body, speciesIds)
+  const germinalPackages = parseGerminalPackages(req.body, speciesIds)
+  const germinalPackagesValidation = validateGerminalPackages(germinalPackages)
   const storageTemperature = (req.body.storageTemperature || '').trim()
 
-  const animalValidation = validateNumberOfAnimals(numberOfAnimals, speciesIds)
-  const packagingValidation = validateNumberOfPackages(numberOfPackages, speciesIds)
-  const temperatureValidation = validateStorageTemperature(storageTemperature, req.session.data)
+  const animalValidation = applyJourneyValidation(
+    req.session.data,
+    validateNumberOfAnimals(numberOfAnimals, speciesIds),
+    keyValuesBySpecies('numberOfAnimals', numberOfAnimals)
+  )
+  const packagingValidation = applyJourneyValidation(
+    req.session.data,
+    validateNumberOfPackages(numberOfPackages, speciesIds),
+    keyValuesBySpecies('numberOfPackages', numberOfPackages)
+  )
+  const temperatureValidation = applyJourneyValidation(
+    req.session.data,
+    validateStorageTemperature(storageTemperature, req.session.data),
+    { storageTemperature }
+  )
   const errors = {
     ...animalValidation.errors,
     ...packagingValidation.errors,
+    ...germinalPackagesValidation.errors,
     ...temperatureValidation.errors
   }
   const errorList = [
     ...animalValidation.errorList,
     ...packagingValidation.errorList,
+    ...germinalPackagesValidation.errorList,
     ...temperatureValidation.errorList
   ]
 
@@ -12012,6 +13349,7 @@ router.post('/consignment-details', (req, res) => {
     req.session.data.errors = errors
     req.session.data.numberOfAnimals = numberOfAnimals
     req.session.data.numberOfPackages = numberOfPackages
+    req.session.data.germinalPackages = germinalPackages
     req.session.data.packageType = {}
     req.session.data.storageTemperature = showsGerminalTemperatureQuestion(req.session.data)
       ? (storageTemperature || null)
@@ -12026,6 +13364,7 @@ router.post('/consignment-details', (req, res) => {
   req.session.data.errors = null
   req.session.data.numberOfAnimals = numberOfAnimals
   req.session.data.numberOfPackages = numberOfPackages
+  req.session.data.germinalPackages = germinalPackages
   req.session.data.packageType = {}
   req.session.data.storageTemperature = showsGerminalTemperatureQuestion(req.session.data)
     ? storageTemperature
@@ -12065,7 +13404,11 @@ router.post('/consignment-gross-weight', (req, res) => {
     return res.redirect(getJourneySaveRedirect(getJourneyFormAction(req), '/notification-hub', req.session.data))
   }
 
-  const validation = validateGrossWeight(grossWeight, req.session.data)
+  const validation = applyJourneyValidation(
+    req.session.data,
+    validateGrossWeight(grossWeight, req.session.data),
+    { grossWeight }
+  )
 
   if (validation.errorList.length) {
     req.session.data.errorList = validation.errorList
@@ -12199,6 +13542,8 @@ router.get('/reason-for-import', (req, res) => {
 })
 
 router.get('/', (req, res) => {
+  applyTransporterDesignChoice(req, res)
+
   const queryIndex = req.originalUrl.indexOf('?')
   const queryString = queryIndex === -1 ? '' : req.originalUrl.slice(queryIndex)
 
@@ -12212,12 +13557,271 @@ router.get('/', (req, res) => {
     return res.redirect(`/live-animals${queryString}`)
   }
 
+  // The "Sign-in to dashboard" version has no page across all the types: its
+  // home is the dashboard for the chosen type, or the start page before that
+  if (res.locals.isEntryVersion) {
+    return res.redirect(res.locals.entryType
+      ? `${ENTRY_BASE_PATH}/${res.locals.entryType}${queryString}`
+      : `${ENTRY_BASE_PATH}/start`)
+  }
+
   if (isDesignRelease21SessionData(req.session.data)) {
     return renderOverallDashboardPage(req, res)
   }
 
   return renderDashboardPage(req, res)
 })
+
+// ---------------------------------------------------------------------------
+// "Sign-in to dashboard" version (/entry)
+//
+// A start page, a sign-in step and a plain list of links lead to a dashboard
+// for each notification type. There is no page across all the types. The
+// version is a separate copy of Design release 2: see app/lib/entry-version.js.
+// These routes only answer inside that version.
+// ---------------------------------------------------------------------------
+const ENTRY_BASE_PATH = '/entry'
+const ENTRY_TYPE_COOKIE = 'entry-type'
+
+function readCookie (req, name) {
+  const header = String((req.headers && req.headers.cookie) || '')
+  const match = header.split(';').map((part) => part.trim()).find((part) => part.indexOf(`${name}=`) === 0)
+
+  return match ? decodeURIComponent(match.slice(name.length + 1)) : ''
+}
+
+const ENTRY_TYPES = {
+  // text is the short name used on the dashboards, and with hint is the link
+  // on the "choose" page (/entry/choose). altLinkText and altHint
+  // are the alternative wording on /entry/choose-2, kept as a
+  // separate page so the two can be compared side by side.
+  'live-animals': {
+    text: 'Live animals',
+    hint: 'Includes livestock, horses, poultry and other birds, pets, bees, reptiles and hatching eggs.',
+    altLinkText: 'Live animals from the EU',
+    altHint: 'Such as livestock, pets, wild animals and zoo animals'
+  },
+  'germinal-products': {
+    text: 'Germinal products',
+    hint: 'Animal semen, ova and embryos.',
+    altLinkText: 'Germinal products from the EU',
+    altHint: 'Animal semen, ova and embryos'
+  },
+  'marine-fish': {
+    text: 'Wild marine fish',
+    hint: 'Wild marine fish, cephalopods and crustaceans.',
+    altLinkText: 'Wild marine fish, cephalopods and crustaceans from any country',
+    placeholder: true
+  },
+  'high-risk-plants': {
+    text: 'High-risk plants',
+    hint: 'Plant products that can carry plant diseases: seed and ware potatoes, wood and bark, and plants for planting.',
+    altLinkText: 'High-risk plant products from the EU',
+    altHint: 'Seed and ware potatoes, wood and bark, and plants for planting only',
+    placeholder: true
+  }
+}
+
+// The "next time you sign in" notice on the choose pages can be hidden for
+// good. The choice is kept in a cookie so it survives signing out.
+const ENTRY_HIDE_NOTICE_COOKIE = 'entry-hide-next-sign-in-notice'
+const ENTRY_CHOOSE_PAGES = ['choose', 'choose-2', 'choose-3', 'choose-4', 'choose-5', 'choose-6']
+
+function getEntryChooseNoticeLocals (req, page) {
+  return {
+    showNextSignInNotice: readCookie(req, ENTRY_HIDE_NOTICE_COOKIE) !== 'yes',
+    hideNextSignInNoticeHref: `${ENTRY_BASE_PATH}/hide-next-sign-in-notice?from=${page}`
+  }
+}
+
+router.get('/hide-next-sign-in-notice', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  const from = ENTRY_CHOOSE_PAGES.includes(req.query.from) ? req.query.from : 'choose'
+
+  res.cookie(ENTRY_HIDE_NOTICE_COOKIE, 'yes', {
+    path: ENTRY_BASE_PATH,
+    sameSite: 'lax',
+    maxAge: 365 * 24 * 60 * 60 * 1000
+  })
+
+  return res.redirect(`${ENTRY_BASE_PATH}/${from}`)
+})
+
+// Commodity type code shown on its own line under each type on the "choose" pages (like
+// CHED-A in IPAFFS). GBN-PP is a placeholder made up for the prototype.
+const ENTRY_TYPE_CODES = {
+  'live-animals': 'GBN-AG',
+  'germinal-products': 'GBN-AG',
+  'high-risk-plants': 'GBN-PP',
+  'marine-fish': 'GBN-FIS'
+}
+
+// Order of the links on the "choose" pages: wild marine fish goes last
+const ENTRY_TYPE_LINK_ORDER = ['live-animals', 'germinal-products', 'high-risk-plants', 'marine-fish']
+
+router.get('/start', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.render('start', { signInHref: `${ENTRY_BASE_PATH}/sign-in` })
+})
+
+router.get('/sign-in', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.render('sign-in', {
+    formAction: `${ENTRY_BASE_PATH}/sign-in`,
+    backLink: `${ENTRY_BASE_PATH}/start`
+  })
+})
+
+router.post('/sign-in', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.redirect(`${ENTRY_BASE_PATH}/choose`)
+})
+
+router.get('/choose', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.render('choose-links', {
+    ...getEntryChooseNoticeLocals(req, 'choose'),
+    typeItems: ENTRY_TYPE_LINK_ORDER.map((value) => ({
+      code: ENTRY_TYPE_CODES[value],
+      text: ENTRY_TYPES[value].text,
+      hint: ENTRY_TYPES[value].hint,
+      href: `${ENTRY_BASE_PATH}/go/${value}`
+    }))
+  })
+})
+
+// Same page with the alternative link wording, for side-by-side comparison
+router.get('/choose-2', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.render('choose-links', {
+    ...getEntryChooseNoticeLocals(req, 'choose-2'),
+    typeItems: ENTRY_TYPE_LINK_ORDER.map((value) => ({
+      code: ENTRY_TYPE_CODES[value],
+      text: ENTRY_TYPES[value].altLinkText,
+      hint: ENTRY_TYPES[value].altHint,
+      href: `${ENTRY_BASE_PATH}/go/${value}`
+    }))
+  })
+})
+
+// Third wording: "from the EU" and "from any country" move out of the link
+// and into the text underneath it
+const ENTRY_TYPE_WORDING_3 = {
+  'live-animals': {
+    text: 'Live animals',
+    hint: 'From the EU, such as livestock, pets, wild animals and zoo animals'
+  },
+  'germinal-products': {
+    text: 'Germinal products',
+    hint: 'From the EU: animal semen, ova and embryos'
+  },
+  'marine-fish': {
+    text: 'Wild marine fish, cephalopods and crustaceans',
+    hint: 'From any country'
+  },
+  'high-risk-plants': {
+    text: 'High-risk plant products',
+    hint: 'From the EU: seed and ware potatoes, wood and bark, and plants for planting only'
+  }
+}
+
+router.get('/choose-3', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.render('choose-links', {
+    ...getEntryChooseNoticeLocals(req, 'choose-3'),
+    typeItems: ENTRY_TYPE_LINK_ORDER.map((value) => ({
+      code: ENTRY_TYPE_CODES[value],
+      ...ENTRY_TYPE_WORDING_3[value],
+      href: `${ENTRY_BASE_PATH}/go/${value}`
+    }))
+  })
+})
+
+// Fourth version: the same wording as /entry/choose-3, shown as a card for
+// each import type instead of a list of links
+router.get('/choose-4', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.render('choose-links', {
+    ...getEntryChooseNoticeLocals(req, 'choose-4'),
+    typeLayout: 'cards',
+    typeItems: ENTRY_TYPE_LINK_ORDER.map((value) => ({
+      code: ENTRY_TYPE_CODES[value],
+      ...ENTRY_TYPE_WORDING_3[value],
+      href: `${ENTRY_BASE_PATH}/go/${value}`
+    }))
+  })
+})
+
+// Fifth version: the cards from /entry/choose-4 stacked in one column
+router.get('/choose-5', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.render('choose-links', {
+    ...getEntryChooseNoticeLocals(req, 'choose-5'),
+    typeLayout: 'cards',
+    typeCardsStacked: true,
+    typeItems: ENTRY_TYPE_LINK_ORDER.map((value) => ({
+      code: ENTRY_TYPE_CODES[value],
+      ...ENTRY_TYPE_WORDING_3[value],
+      href: `${ENTRY_BASE_PATH}/go/${value}`
+    }))
+  })
+})
+
+// Sixth version: the stacked cards from /entry/choose-5 with the code
+// right-aligned at the top of each card
+router.get('/choose-6', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  return res.render('choose-links', {
+    ...getEntryChooseNoticeLocals(req, 'choose-6'),
+    typeLayout: 'cards',
+    typeCardsStacked: true,
+    typeCodeRightAligned: true,
+    typeItems: ENTRY_TYPE_LINK_ORDER.map((value) => ({
+      code: ENTRY_TYPE_CODES[value],
+      ...ENTRY_TYPE_WORDING_3[value],
+      href: `${ENTRY_BASE_PATH}/go/${value}`
+    }))
+  })
+})
+
+// Remembers the chosen type and opens its dashboard
+router.get('/go/:type', (req, res, next) => {
+  if (!res.locals.isEntryVersion) return next()
+
+  const type = String(req.params.type || '')
+
+  if (!ENTRY_TYPES[type]) {
+    return res.redirect(`${ENTRY_BASE_PATH}/choose`)
+  }
+
+  res.cookie(ENTRY_TYPE_COOKIE, type, { path: ENTRY_BASE_PATH, sameSite: 'lax' })
+
+  return res.redirect(`${ENTRY_BASE_PATH}/${type}`)
+})
+
+// Types with no journey in the prototype yet get a placeholder dashboard
+Object.keys(ENTRY_TYPES)
+  .filter((type) => ENTRY_TYPES[type].placeholder)
+  .forEach((type) => {
+    router.get(`/${type}`, (req, res, next) => {
+      if (!res.locals.isEntryVersion) return next()
+
+      return res.render('placeholder-dashboard', {
+        serviceNavActive: 'dashboard',
+        placeholderTypeName: ENTRY_TYPES[type].text
+      })
+    })
+  })
 
 router.get('/live-animals', (req, res) => {
   return renderDashboardPage(req, res)
@@ -12359,6 +13963,12 @@ router.get('/notifications/copy-as-new', (req, res) => {
 })
 
 router.get('/notifications/amend', (req, res) => {
+  // An Amend example on the dashboard is already being amended, so
+  // it opens in the amend state without asking to confirm.
+  if (hasJourneyUpdates(req.session.data) && String(req.query.resume || '') === '1') {
+    return startAmendNotification(req, res)
+  }
+
   if (isDesignRelease21SessionData(req.session.data)) {
     return renderAmendNotificationPage(req, res)
   }
@@ -12566,6 +14176,13 @@ router.post('/address-book/add', (req, res) => {
       return res.redirect('/transporter/add')
     }
 
+    if (addressBookCategoryUsesLookup(category.value)) {
+      req.session.data.addressBookLookupAddressId = null
+      req.session.data.addressBookLookup = null
+      req.session.data.addressBookManualAddress = null
+      return res.redirect(`${addressBookBasePath}/add/find-address`)
+    }
+
     return res.redirect(`${addressBookBasePath}/add/lookup`)
   }
 
@@ -12592,7 +14209,17 @@ router.get('/address-book/add/lookup', (req, res) => {
   }
 
   if (res.locals.isDesignRelease2Version && isAddressBookUsageCategory(req.session.data.addressBookAddressCategory)) {
-    return renderAddressBookAddDetailsPage(req, res)
+    // A UK address starts on the find an address page
+    if (
+      addressBookCategoryUsesLookup(req.session.data.addressBookAddressCategory) &&
+      !req.session.data.addressBookLookupAddressId &&
+      !req.session.data.addressBookManualAddress &&
+      !isManualAddressRequest(req)
+    ) {
+      return res.redirect(`${getAddressBookBasePath(res)}/add/find-address`)
+    }
+
+    return renderAddressBookAddDetailsPage(req, res, isManualAddressRequest(req) ? { showManualAddress: true } : {})
   }
 
   return renderAddressBookLookupPage(req, res)
@@ -12753,17 +14380,37 @@ router.post('/address-book/:addressId/edit', (req, res) => {
 
   const manualAddress = parseAddressBookManualAddressBody(req.body)
   const validation = validateAddressBookManualAddress(manualAddress)
+  const hasUpdates = hasJourneyUpdates(req.session.data)
+  const canChangeUses = hasUpdates && getAddressBookEntryUseOptions(entry).length > 0
+  const selectedAddressUses = canChangeUses
+    ? parseAddressBookUses(req.body.addressUses, entry.category)
+    : []
+
+  if (canChangeUses && !selectedAddressUses.length) {
+    validation.errors.addressUses = { text: 'Select what this address can be used for' }
+    validation.errorList.push({
+      text: 'Select what this address can be used for',
+      href: '#addressUses'
+    })
+  }
 
   if (validation.errorList.length) {
     req.session.data.errorList = validation.errorList
     req.session.data.errors = validation.errors
 
     return renderAddressBookEditPage(req, res, {
-      manualAddress: validation.value
+      manualAddress: validation.value,
+      ...(canChangeUses ? { selectedAddressUses } : {})
     })
   }
 
-  updateAddressBookEntry(req.session.data, addressId, validation.value, entry.type)
+  // The updated versions save the uses that were ticked, or keep all the entry's types
+  // where they cannot be changed. Other versions keep the entry's main type.
+  const addressTypes = canChangeUses
+    ? selectedAddressUses
+    : (hasUpdates ? entry.types : entry.type)
+
+  updateAddressBookEntry(req.session.data, addressId, validation.value, addressTypes)
   req.session.data.errorList = null
   req.session.data.errors = null
   req.session.data.addressBookSuccessMessage = formatAddressBookUpdatedMessage(validation.value.nameOrOrganisation)
@@ -13145,9 +14792,16 @@ router.post('/reason-for-import', (req, res) => {
     return res.redirect(getJourneySaveRedirect(getJourneyFormAction(req), '/notification-hub', req.session.data))
   }
 
-  const validation = validateImportReasonProceed({
+  const validation = applyJourneyValidation(req.session.data, validateImportReasonProceed({
     sessionData: req.session.data,
     importReason,
+    internalMarketPurpose,
+    transhipmentDestinationCountry,
+    transitExitBorderControlPost,
+    transitDestinationCountry,
+    temporaryAdmissionExitDate,
+    temporaryAdmissionPortOfExit
+  }), {
     internalMarketPurpose,
     transhipmentDestinationCountry,
     transitExitBorderControlPost,
@@ -13243,6 +14897,17 @@ router.post('/animal-identification-details', (req, res) => {
       rawIdentifiers,
       speciesId
     )
+    const missingIdentifierError = allowsBlankJourneyAnswers(req.session.data)
+      ? null
+      : getMissingIdentifierError(panel.identifierFields, values, speciesId)
+
+    if (!errorList.length && missingIdentifierError) {
+      errors[missingIdentifierError.key] = { text: missingIdentifierError.text }
+      errorList.push({
+        text: missingIdentifierError.text,
+        href: `#${missingIdentifierError.key}`
+      })
+    }
 
     if (errorList.length) {
       req.session.data.errorList = errorList
@@ -13344,7 +15009,9 @@ router.post('/arrival-details', (req, res) => {
     return res.redirect(getJourneySaveRedirect(getJourneyFormAction(req), '/notification-hub', req.session.data))
   }
 
-  const validation = validateArrivalDetails(values)
+  const validation = applyJourneyValidation(req.session.data, validateArrivalDetails(values), {
+    meansOfTransport: values.meansOfTransport
+  })
 
   if (validation.errorList.length) {
     req.session.data.errorList = validation.errorList
@@ -13470,8 +15137,38 @@ router.get('/transport-details', (req, res) => {
 router.get('/transporter', (req, res) => {
   ensurePrototypeNotificationReference(req.session.data)
 
+  applyTransporterDesignChoice(req, res)
+
+  const searchQuery = (req.query.search || '').trim()
+  const wantsChange = String(req.query.change || '') === '1'
+
+  if (isTransporterTypeFlow(req, res)) {
+    const sessionData = req.session.data
+    const hasSelection = Boolean(sessionData.transporter && sessionData.transporter.name)
+    // Change goes back to the list the selected transporter came from
+    const listType = normaliseTransporterListType(req.query.type) ||
+      (wantsChange && hasSelection ? normaliseTransporterListType(sessionData.transporter.type) : '')
+    const wantsTypeQuestion = String(req.query['change-type'] || '') === '1'
+
+    if (!listType && (!hasSelection || wantsChange || wantsTypeQuestion)) {
+      req.session.data.errorList = null
+      req.session.data.errors = null
+
+      return renderTransporterTypePage(req, res)
+    }
+
+    return renderTransporterPage(req, res, {
+      searchQuery,
+      transporterListType: listType,
+      showTransporterTable: Boolean(listType),
+      ...(listType ? { backLink: '/transporter?change-type=1' } : {})
+    })
+  }
+
   return renderTransporterPage(req, res, {
-    searchQuery: (req.query.search || '').trim()
+    searchQuery,
+    // The updated versions show the selected transporter as a summary until the user chooses to change it
+    showTransporterTable: wantsChange
   })
 })
 
@@ -13538,6 +15235,45 @@ router.post('/transporter/add/private', (req, res) => {
     return res.redirect(getTransporterAddCancelRedirect(req, res))
   }
 
+  // Postcode lookup steps: find address, select an address, or enter manually
+  if (res.locals.isDesignRelease2Version) {
+    const blankAddress = { addressLine1: '', addressLine2: '', townOrCity: '', county: '', postcode: '' }
+    const lookupFormValues = { ...formValues, country: formValues.country || 'United Kingdom' }
+
+    if (action === 'manual' || action === 'change') {
+      req.session.data.errorList = null
+      req.session.data.errors = null
+
+      return renderTransporterAddPrivatePage(req, res, {
+        formValues: { ...lookupFormValues, ...blankAddress },
+        lookupStep: action === 'manual' ? 'details' : 'postcode'
+      })
+    }
+
+    const postcodeLookupLocals = getAddAddressPostcodeLookupLocals(req, true)
+
+    if (postcodeLookupLocals) {
+      const chosenAddress = postcodeLookupLocals.manualAddress
+
+      return renderTransporterAddPrivatePage(req, res, {
+        lookupStep: postcodeLookupLocals.lookupStep,
+        lookupPostcode: postcodeLookupLocals.lookupPostcode,
+        lookupResultItems: postcodeLookupLocals.lookupResultItems || [],
+        formValues: chosenAddress
+          ? {
+              ...lookupFormValues,
+              addressLine1: chosenAddress.addressLine1 || '',
+              addressLine2: chosenAddress.addressLine2 || '',
+              townOrCity: chosenAddress.townOrCity || '',
+              county: chosenAddress.county || '',
+              postcode: postcodeLookupLocals.lookupPostcode,
+              country: 'United Kingdom'
+            }
+          : { ...lookupFormValues, ...blankAddress }
+      })
+    }
+  }
+
   const validation = validateTransporterPrivateForm(formValues)
 
   if (validation.errorList.length) {
@@ -13546,7 +15282,8 @@ router.post('/transporter/add/private', (req, res) => {
     req.session.data.transporterPrivateForm = validation.value
 
     return renderTransporterAddPrivatePage(req, res, {
-      formValues: validation.value
+      formValues: validation.value,
+      lookupStep: 'details'
     })
   }
 
@@ -13570,6 +15307,12 @@ router.get('/transporter/add/commercial', (req, res) => {
     return
   }
 
+  // Arriving by a link (including the Back links between steps) starts clean
+  if (res.locals.isDesignRelease2Version) {
+    req.session.data.errorList = null
+    req.session.data.errors = null
+  }
+
   return renderTransporterAddCommercialPage(req, res)
 })
 
@@ -13591,6 +15334,106 @@ router.post('/transporter/add/commercial', (req, res) => {
     return res.redirect(getTransporterAddCancelRedirect(req, res))
   }
 
+  // Steps: transporter details, find address, select an address, or enter manually
+  if (res.locals.isDesignRelease2Version) {
+    // Keep what has been entered so far, so Back links and later steps have it
+    req.session.data.transporterCommercialForm = formValues
+
+    if (action === 'transporter-continue') {
+      const transporterValidation = validateTransporterCommercialForm(formValues)
+      const transporterFields = ['transporterCommercialAuthorisationNumber']
+      const transporterErrors = {}
+
+      transporterFields.forEach((field) => {
+        if (transporterValidation.errors[field]) {
+          transporterErrors[field] = transporterValidation.errors[field]
+        }
+      })
+
+      const transporterErrorList = transporterValidation.errorList.filter((error) =>
+        Object.values(transporterErrors).some((fieldError) => fieldError.text === error.text)
+      )
+
+      req.session.data.errorList = transporterErrorList.length ? transporterErrorList : null
+      req.session.data.errors = transporterErrorList.length ? transporterErrors : null
+
+      return renderTransporterAddCommercialPage(req, res, {
+        formValues,
+        lookupStep: transporterErrorList.length ? 'transporter' : 'postcode'
+      })
+    }
+
+    if (action === 'manual' || action === 'change') {
+      req.session.data.errorList = null
+      req.session.data.errors = null
+
+      return renderTransporterAddCommercialPage(req, res, {
+        formValues: action === 'manual'
+          ? { ...formValues, addressLine1: '', addressLine2: '', townOrCity: '', county: '', postcode: '' }
+          : formValues,
+        lookupStep: action === 'manual' ? 'details' : 'postcode',
+        selectedLookupAddressId: ''
+      })
+    }
+
+    // Design release 2.1: commercial transporters can only be added from Northern Ireland
+    const lookupPostcodeEntered = String(req.body.addressPostcode || '').trim()
+
+    if (
+      isTransporterTypeFlow(req, res) &&
+      action === 'find' &&
+      lookupPostcodeEntered &&
+      (!isUkPostcode(lookupPostcodeEntered) || !/^bt/i.test(lookupPostcodeEntered))
+    ) {
+      const text = 'Enter a full Northern Ireland postcode, like BT1 5GS'
+
+      req.session.data.errorList = [{ text, href: '#address-postcode' }]
+      req.session.data.errors = { addressPostcode: { text } }
+
+      return renderTransporterAddCommercialPage(req, res, {
+        lookupStep: 'postcode',
+        lookupPostcode: lookupPostcodeEntered,
+        formValues
+      })
+    }
+
+    const postcodeLookupLocals = getAddAddressPostcodeLookupLocals(
+      req,
+      true,
+      addressBookLookupAddresses.northernIrelandAddresses
+    )
+
+    if (postcodeLookupLocals) {
+      const chosenAddress = postcodeLookupLocals.manualAddress
+
+      return renderTransporterAddCommercialPage(req, res, {
+        lookupStep: postcodeLookupLocals.lookupStep,
+        lookupPostcode: postcodeLookupLocals.lookupPostcode,
+        lookupResultItems: postcodeLookupLocals.lookupResultItems || [],
+        selectedLookupAddressId: postcodeLookupLocals.selectedLookupAddressId || '',
+        formValues: chosenAddress
+          ? {
+              ...formValues,
+              name: (req.body.transporterCommercialName || '').trim() || chosenAddress.nameOrOrganisation || '',
+              addressLine1: chosenAddress.addressLine1 || '',
+              addressLine2: chosenAddress.addressLine2 || '',
+              townOrCity: chosenAddress.townOrCity || '',
+              county: chosenAddress.county || '',
+              postcode: postcodeLookupLocals.lookupPostcode
+            }
+          : {
+              ...formValues,
+              name: (req.body.transporterCommercialName || '').trim(),
+              addressLine1: '',
+              addressLine2: '',
+              townOrCity: '',
+              county: '',
+              postcode: ''
+            }
+      })
+    }
+  }
+
   const validation = validateTransporterCommercialForm(formValues)
 
   if (validation.errorList.length) {
@@ -13598,8 +15441,11 @@ router.post('/transporter/add/commercial', (req, res) => {
     req.session.data.errors = validation.errors
     req.session.data.transporterCommercialForm = validation.value
 
+    const hasTransporterStepErrors = Boolean(validation.errors.transporterCommercialAuthorisationNumber)
+
     return renderTransporterAddCommercialPage(req, res, {
       formValues: validation.value,
+      lookupStep: hasTransporterStepErrors ? 'transporter' : 'details',
       showManualAddress: true,
       addressLookup: formValues.addressLookup || '',
       selectedLookupAddressId: formValues.lookupAddressId || ''
@@ -13619,6 +15465,109 @@ router.post('/transporter/add/commercial', (req, res) => {
   return res.redirect(redirectTo)
 })
 
+// Transporter redesign: Northern Ireland transporters can be changed or deleted
+router.get('/transporter/:transporterId/edit', (req, res) => {
+  const transporter = getManageableTransporter(req, res)
+
+  if (!transporter) {
+    return res.redirect('/transporter')
+  }
+
+  req.session.data.errorList = null
+  req.session.data.errors = null
+
+  return renderTransporterEditPage(req, res, transporter)
+})
+
+router.post('/transporter/:transporterId/edit', (req, res) => {
+  const transporter = getManageableTransporter(req, res)
+
+  if (!transporter) {
+    return res.redirect('/transporter')
+  }
+
+  const sessionData = req.session.data
+  const form = parseTransporterEditFormBody(req.body)
+  const isPrivate = normaliseTransporterListType(transporter.type) === 'private'
+  const validation = validateTransporterEditForm(form, isPrivate)
+
+  if (validation.errorList.length) {
+    sessionData.errorList = validation.errorList
+    sessionData.errors = validation.errors
+
+    return renderTransporterEditPage(req, res, transporter, { formValues: form })
+  }
+
+  const addressForm = {
+    ...form,
+    postcode: isUkPostcode(form.postcode) ? formatUkPostcode(form.postcode) : form.postcode,
+    country: isPrivate
+      ? ((transporter.details || {}).country || 'United Kingdom')
+      : COMMERCIAL_TRANSPORTER_COUNTRY
+  }
+  const changes = {
+    name: form.name,
+    address: [form.addressLine1, form.addressLine2, form.townOrCity, form.county, addressForm.postcode]
+      .filter(Boolean)
+      .join(', '),
+    approvalNumber: isPrivate ? transporter.approvalNumber : form.authorisationNumber,
+    telephone: form.phone,
+    email: form.email,
+    details: buildTransporterAddressDetails(addressForm)
+  }
+
+  sessionData.transporterEdits = { ...(sessionData.transporterEdits || {}), [transporter.id]: changes }
+  sessionData.errorList = null
+  sessionData.errors = null
+
+  // Keep the notification in step if this is the selected transporter
+  if (sessionData.transporterId === transporter.id) {
+    syncTransporterSession(sessionData, { ...transporter, ...changes })
+  }
+
+  sessionData.transporterSuccessMessage = `${form.name} updated.`
+
+  return res.redirect(getTransporterListPath(transporter))
+})
+
+router.get('/transporter/:transporterId/delete', (req, res) => {
+  const transporter = getManageableTransporter(req, res)
+
+  if (!transporter) {
+    return res.redirect('/transporter')
+  }
+
+  return res.render('transporter-delete', {
+    backLink: getTransporterListPath(transporter),
+    isPrivate: normaliseTransporterListType(transporter.type) === 'private',
+    formAction: `/transporter/${encodeURIComponent(transporter.id)}/delete`,
+    transporter,
+    notificationReference: req.session.data.notificationReference || PROTOTYPE_NOTIFICATION_REFERENCE,
+    data: req.session.data
+  })
+})
+
+router.post('/transporter/:transporterId/delete', (req, res) => {
+  const transporter = getManageableTransporter(req, res)
+
+  if (!transporter) {
+    return res.redirect('/transporter')
+  }
+
+  const sessionData = req.session.data
+
+  sessionData.deletedTransporterIds = [...(sessionData.deletedTransporterIds || []), transporter.id]
+
+  if (sessionData.transporterId === transporter.id) {
+    sessionData.transporterId = null
+    sessionData.transporter = null
+  }
+
+  sessionData.transporterSuccessMessage = `${transporter.name} deleted.`
+
+  return res.redirect(getTransporterListPath(transporter))
+})
+
 router.post('/transporter', (req, res) => {
   ensurePrototypeNotificationReference(req.session.data)
 
@@ -13626,6 +15575,40 @@ router.post('/transporter', (req, res) => {
   const searchQuery = (req.body.search || '').trim()
   const action = (req.body.action || '').trim()
   const transporter = getTransporterById(transporterId, req.session.data)
+
+  // The updated versions let the user clear the selected transporter
+  if (action === 'remove-transporter' && hasJourneyUpdates(req.session.data)) {
+    req.session.data.transporterId = null
+    req.session.data.transporter = null
+    req.session.data.errorList = null
+    req.session.data.errors = null
+
+    return res.redirect('/transporter')
+  }
+
+  // Design release 2.1: the type question leads to the list for that type
+  if (
+    isTransporterTypeFlow(req, res) &&
+    req.body.transporterStep === 'type' &&
+    !isJourneySoftSaveAction(getJourneyFormAction(req))
+  ) {
+    const listType = normaliseTransporterListType(req.body.transporterType)
+
+    if (listType) {
+      req.session.data.errorList = null
+      req.session.data.errors = null
+
+      return res.redirect(`/transporter?type=${listType}`)
+    }
+
+    // Templates can leave the transporter blank
+    if (!isCreatingTemplateJourney(req.session.data) && !isEditingTemplateFromReview(req.session.data)) {
+      req.session.data.errorList = [{ text: 'Select a transporter type', href: '#transporter-type' }]
+      req.session.data.errors = { transporterType: { text: 'Select a transporter type' } }
+
+      return renderTransporterTypePage(req, res)
+    }
+  }
 
   if (isJourneySoftSaveAction(getJourneyFormAction(req))) {
     if (transporter) {
@@ -13675,7 +15658,7 @@ router.post('/cph-number', (req, res) => {
     return res.redirect('/roles-and-addresses')
   }
 
-  const validation = validateCphNumber(parseCphNumberBody(req.body))
+  const validation = applyJourneyValidation(req.session.data, validateCphNumber(parseCphNumberBody(req.body)))
 
   if (validation.errorList.length) {
     req.session.data.errorList = validation.errorList
@@ -13750,7 +15733,10 @@ router.post('/permanent-address/select', (req, res) => {
   const action = (req.body.action || '').trim()
   const choices = parsePermanentAddressChoices(req.body)
   const addressDetails = parsePermanentAddressDetails(req.body)
-  const validation = validatePermanentAddressAnimalsForm(choices, req.session.data, addressDetails)
+  const validation = applyJourneyValidation(
+    req.session.data,
+    validatePermanentAddressAnimalsForm(choices, req.session.data, addressDetails)
+  )
 
   if (validation.errorList.length) {
     req.session.data.errorList = validation.errorList
@@ -13849,6 +15835,13 @@ router.post('/roles-and-addresses', (req, res) => {
     return res.redirect('/roles-and-addresses')
   }
 
+  if (action.startsWith('remove-address:')) {
+    const sectionId = action.split(':')[1]
+    removeConsignmentAddressFromSection(req.session.data, sectionId)
+
+    return res.redirect('/roles-and-addresses')
+  }
+
   req.session.data.errorList = null
   req.session.data.errors = null
 
@@ -13910,13 +15903,203 @@ router.post('/intro/sign-in', function (req, res) {
   return res.redirect('/design-release-2.1')
 })
 
+// Spike: registered office addresses for a postcode, from the Companies House
+// files that `npm run build:postcode-addresses` writes.
+const { lookupPostcode } = require('./utils/postcode-address-lookup')
+
+const POSTCODE_ERRORS = {
+  missing: 'Enter a postcode',
+  invalid: 'Enter a full UK postcode, like BB4 4AA'
+}
+
+router.get('/postcode-lookup', async function (req, res, next) {
+  if (req.query.postcode === undefined) return res.render('postcode-lookup')
+
+  try {
+    const lookup = await lookupPostcode(req.query.postcode)
+
+    return res.render('postcode-lookup', {
+      postcodeInput: String(req.query.postcode),
+      postcodeError: POSTCODE_ERRORS[lookup.status],
+      lookup
+    })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+// Finding an address takes two pages in front of a UK address form: the user
+// enters a postcode on the first, picks one of the registered office addresses
+// there from a list on the second, and the form opens with it filled in.
+//
+// `route` is the first page's route. `urls(res)` gives the links: `page` (the
+// first page as the browser sees it), `back` and `manual`. `guard` redirects
+// and returns true when the pages do not apply. `onChosen` sends the user on
+// with the address they picked.
+function mountFindAddress ({ route, urls, guard, onChosen }) {
+  const postcodeQuery = (postcode) => `findAddressPostcode=${encodeURIComponent(postcode)}`
+
+  function renderPostcodePage (req, res, { postcodeInput = '', postcodeError = null } = {}) {
+    const links = urls(res)
+
+    return res.render('find-address', {
+      pageHeading: links.heading,
+      formAction: links.page,
+      backLink: links.back,
+      manualHref: links.manual,
+      cancelHref: links.cancel,
+      cancelText: links.cancelText,
+      postcodeInput,
+      postcodeError,
+      errorList: postcodeError ? [{ text: postcodeError, href: '#postcode' }] : null
+    })
+  }
+
+  function renderSelectPage (req, res, postcode, { addressError = null } = {}) {
+    const links = urls(res)
+    const addresses = getPostcodeLookupAddresses(postcode)
+    const shown = formatPostcode(postcode)
+
+    return res.render('find-address-select', {
+      formAction: `${links.page}/select`,
+      backLink: `${links.page}?${postcodeQuery(shown)}`,
+      changeHref: `${links.page}?${postcodeQuery(shown)}`,
+      manualHref: links.manual,
+      cancelHref: links.cancel,
+      cancelText: links.cancelText,
+      postcode: shown,
+      addressCount: addresses.length,
+      addressError,
+      errorList: addressError ? [{ text: addressError, href: '#address-id' }] : null,
+      addressItems: [
+        { value: '', text: `${addresses.length} ${addresses.length === 1 ? 'address' : 'addresses'} found` },
+        ...addresses.map((address) => ({
+          value: address.id,
+          text: address.label,
+          selected: address.id === req.body?.foundAddressId
+        }))
+      ]
+    })
+  }
+
+  // The postcode the select page is for, or null when it is not a full one.
+  function selectedPostcode (req) {
+    const raw = req.method === 'POST' ? req.body.findAddressPostcode : req.query.findAddressPostcode
+    const postcode = normalisePostcode(raw)
+
+    return postcode && isFullPostcode(postcode) ? postcode : null
+  }
+
+  router.get(route, (req, res) => {
+    if (guard(req, res)) return
+
+    return renderPostcodePage(req, res, { postcodeInput: req.query.findAddressPostcode || '' })
+  })
+
+  router.post(route, (req, res) => {
+    if (guard(req, res)) return
+
+    const rawPostcode = req.body.findAddressPostcode || ''
+    const postcode = normalisePostcode(rawPostcode)
+
+    if (!postcode || !isFullPostcode(postcode)) {
+      return renderPostcodePage(req, res, {
+        postcodeInput: rawPostcode,
+        postcodeError: postcode ? POSTCODE_ERRORS.invalid : POSTCODE_ERRORS.missing
+      })
+    }
+
+    return res.redirect(`${urls(res).page}/select?${postcodeQuery(formatPostcode(postcode))}`)
+  })
+
+  router.get(`${route}/select`, (req, res) => {
+    if (guard(req, res)) return
+
+    const postcode = selectedPostcode(req)
+    if (!postcode) return res.redirect(urls(res).page)
+
+    return renderSelectPage(req, res, postcode)
+  })
+
+  router.post(`${route}/select`, (req, res) => {
+    if (guard(req, res)) return
+
+    const postcode = selectedPostcode(req)
+    if (!postcode) return res.redirect(urls(res).page)
+
+    const found = getPostcodeLookupAddressById(req.body.foundAddressId)
+    if (!found) return renderSelectPage(req, res, postcode, { addressError: 'Select an address' })
+
+    return onChosen(req, res, found)
+  })
+}
+
+mountFindAddress({
+  route: '/address-book/add/find-address',
+  urls: (res) => {
+    const addressBookBasePath = getAddressBookBasePath(res)
+
+    return {
+      page: `${addressBookBasePath}/add/find-address`,
+      back: `${addressBookBasePath}/add`,
+      manual: `${addressBookBasePath}/add/lookup?manual=true`,
+      cancel: addressBookBasePath,
+      cancelText: 'Cancel and return to address book'
+    }
+  },
+  guard: (req, res) => {
+    if (res.locals.isDesignRelease2Version && addressBookCategoryUsesLookup(req.session.data.addressBookAddressCategory)) {
+      return false
+    }
+
+    res.redirect(`${getAddressBookBasePath(res)}/add`)
+    return true
+  },
+  onChosen: (req, res, found) => {
+    req.session.data.errorList = null
+    req.session.data.errors = null
+    req.session.data.addressBookLookupAddressId = found.id
+    req.session.data.addressBookLookup = found.label
+    req.session.data.addressBookManualAddress = null
+
+    return res.redirect(`${getAddressBookBasePath(res)}/add/lookup`)
+  }
+})
+
+consignmentAddressSections
+  .filter((section) => section.selectable && consignmentAddAddressUsesLookup(section.id))
+  .forEach((section) => {
+    mountFindAddress({
+      route: `${section.path}/find-address`,
+      urls: () => ({
+        heading: getConsignmentAddAddressHeading(section.id),
+        page: `${section.path}/find-address`,
+        back: section.path,
+        manual: `${section.path}/add-address?manual=true`,
+        cancel: '/notification-hub',
+        cancelText: 'Cancel and return to hub'
+      }),
+      guard: (req, res) => {
+        if (isDesignRelease21SessionData(req.session.data)) return false
+
+        res.redirect(`/address-book/add?from=${section.id}`)
+        return true
+      },
+      onChosen: (req, res, found) => {
+        return res.redirect(`${section.path}/add-address?foundAddressId=${encodeURIComponent(found.id)}`)
+      }
+    })
+  })
+
 const { mountTestingVersion } = require('./lib/testing-version')
 const { mountTesting3Version } = require('./lib/testing3-version')
 const { mountTesting4Version } = require('./lib/testing4-version')
 const { mountDesignRelease21Version } = require('./lib/design-release-2.1-version')
+const { mountEntryVersion } = require('./lib/entry-version')
 
 // Mount the longer /testing* paths before /testing so Express does not treat them as that route
 mountTesting4Version(govukPrototypeKit, router)
 mountTesting3Version(govukPrototypeKit, router)
 mountTestingVersion(govukPrototypeKit, router)
 mountDesignRelease21Version(govukPrototypeKit, router)
+mountEntryVersion(govukPrototypeKit, router)

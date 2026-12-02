@@ -16,6 +16,22 @@ function formatSpeciesOptionLabel (commodity, species) {
   return `${commodity.name} (${species.label})`
 }
 
+// Label for a selected species chip. It matches the search row, but leaves the
+// name out when it would only repeat the commodity name shown beside the chip
+// or the Latin name itself.
+function formatSelectedSpeciesLabel (commodity, species) {
+  const commonName = String(species.commonName || '').trim()
+  const repeats = [commodity.name, species.label].some((text) => {
+    return String(text || '').trim().toLowerCase() === commonName.toLowerCase()
+  })
+
+  if (!commonName || repeats) {
+    return species.label
+  }
+
+  return `${commonName} (${species.label})`
+}
+
 function textMatchesQuery (text, query) {
   const queryWords = query
     .toLowerCase()
@@ -49,16 +65,26 @@ function textMatchesQuery (text, query) {
 }
 
 function speciesMatchesQuery (species, query) {
-  const searchable = [species.label, species.commonName].filter(Boolean)
+  const searchable = [species.label, species.commonName, ...(species.searchTerms || [])].filter(Boolean)
 
   return searchable.some((value) => textMatchesQuery(value, query))
 }
 
-function commodityNameOrCodeMatches (commodity, query) {
-  const normalisedQuery = query.toLowerCase()
-  const code = commodity.code.toLowerCase()
+function codeMatchesQuery (commodity, query) {
+  const codeQuery = query.toLowerCase().replace(/[.\s]/g, '')
 
-  return textMatchesQuery(commodity.name, query) || code.startsWith(normalisedQuery)
+  if (!codeQuery) {
+    return false
+  }
+
+  return [commodity.code, ...(commodity.codes || [])]
+    .some((code) => code.toLowerCase().startsWith(codeQuery))
+}
+
+function commodityMatchesQuery (commodity, query) {
+  const names = [commodity.name, ...(commodity.searchTerms || [])]
+
+  return names.some((name) => textMatchesQuery(name, query)) || codeMatchesQuery(commodity, query)
 }
 
 function getFilteredSpecies (commodity, query) {
@@ -66,7 +92,7 @@ function getFilteredSpecies (commodity, query) {
     return []
   }
 
-  if (commodityNameOrCodeMatches(commodity, query)) {
+  if (commodityMatchesQuery(commodity, query)) {
     return commodity.species
   }
 
@@ -228,6 +254,24 @@ function getCommoditiesFromRoot (root) {
   }
 }
 
+function addCommonNamesToSearchTerms (commodities, namesBySpeciesId) {
+  commodities.forEach((commodity) => {
+    commodity.species.forEach((species) => {
+      const names = namesBySpeciesId[species.id]
+
+      if (!Array.isArray(names)) {
+        return
+      }
+
+      const searchTerms = species.searchTerms || []
+      const known = new Set(searchTerms.map((term) => term.toLowerCase()))
+      const newNames = names.filter((name) => !known.has(name.toLowerCase()))
+
+      species.searchTerms = [...searchTerms, ...newNames]
+    })
+  })
+}
+
 function getInitialSelections (root) {
   const dataEl = root.querySelector('.app-commodity-search__initial')
 
@@ -266,6 +310,31 @@ function initCommoditySearch (root) {
   }
 
   const selectedValues = new Set(getInitialSelections(root))
+  let commonNamesRequested = false
+
+  function loadCommonNames () {
+    const commonNamesUrl = root.dataset.commonNamesUrl
+
+    if (commonNamesRequested || !commonNamesUrl) {
+      return
+    }
+
+    commonNamesRequested = true
+
+    fetch(commonNamesUrl)
+      .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
+      .then((data) => {
+        addCommonNamesToSearchTerms(commodities, (data && data.names) || {})
+        root.dataset.commonNamesLoaded = 'true'
+
+        if (!results.hidden && input.value.trim().length >= MIN_SEARCH_LENGTH) {
+          renderResults(input.value)
+        }
+      })
+      .catch((error) => {
+        console.warn(`Common names not loaded from ${commonNamesUrl}; search uses the names on the page`, error)
+      })
+  }
 
   function getCommodityById (commodityId) {
     return commodities.find((commodity) => commodity.id === commodityId)
@@ -419,7 +488,7 @@ function initCommoditySearch (root) {
 
       groups.get(commodity.id).items.push({
         value,
-        chipLabel: species.label
+        chipLabel: formatSelectedSpeciesLabel(commodity, species)
       })
     })
 
@@ -554,7 +623,7 @@ function initCommoditySearch (root) {
               ${disabled ? 'disabled' : ''}
             >
             <label class="govuk-checkboxes__label app-commodity-search__row-label" for="${checkboxId}">
-              ${labelHtml}
+              <span class="app-commodity-search__row-text">${labelHtml}</span>
             </label>
           </div>
         </div>
@@ -651,10 +720,13 @@ function initCommoditySearch (root) {
   }
 
   input.addEventListener('input', () => {
+    loadCommonNames()
     renderResults(input.value)
   })
 
   input.addEventListener('focus', () => {
+    loadCommonNames()
+
     if (input.value.trim().length >= MIN_SEARCH_LENGTH) {
       renderResults(input.value)
     }

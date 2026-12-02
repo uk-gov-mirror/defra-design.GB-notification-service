@@ -2,6 +2,7 @@
 
 {% from "govuk/components/back-link/macro.njk" import govukBackLink %}
 {% from "govuk/components/button/macro.njk" import govukButton %}
+{% from "govuk/components/checkboxes/macro.njk" import govukCheckboxes %}
 {% from "govuk/components/input/macro.njk" import govukInput %}
 {% from "govuk/components/notification-banner/macro.njk" import govukNotificationBanner %}
 {% from "govuk/components/pagination/macro.njk" import govukPagination %}
@@ -62,28 +63,8 @@
       </div>
     </section>
 
-    <section class="app-dr2-dashboard-glance" aria-labelledby="dashboard-glance-heading">
-      <h2 class="app-dr2-dashboard-glance__heading" id="dashboard-glance-heading">Summary</h2>
-
-      <div class="app-dr2-dashboard-glance__cards">
-        <article class="app-dr2-dashboard-glance-card app-dr2-dashboard-glance-card--action">
-          <h3 class="app-dr2-dashboard-glance-card__title">Action needed</h3>
-          <p class="app-dr2-dashboard-glance-card__description">Tasks requiring your attention</p>
-          <p class="app-dr2-dashboard-glance-card__count">{{ glanceCounts.actionNeeded }}</p>
-          <a class="govuk-link app-dr2-dashboard-glance-card__link" href="{{ actionsHref }}">View tasks</a>
-        </article>
-
-        <article class="app-dr2-dashboard-glance-card">
-          <h3 class="app-dr2-dashboard-glance-card__title">Status updated</h3>
-          <p class="app-dr2-dashboard-glance-card__description">Changes in the past 24 hours</p>
-          <p class="app-dr2-dashboard-glance-card__count app-dr2-dashboard-glance-card__count--blue">{{ glanceCounts.statusChange }}</p>
-          <a class="govuk-link app-dr2-dashboard-glance-card__link" href="{{ changesHref }}">View updates</a>
-        </article>
-      </div>
-    </section>
-
     <section class="app-dr2-dashboard-notifications" aria-labelledby="dashboard-notifications-heading">
-      <h2 class="app-dr2-dashboard-notifications__heading" id="dashboard-notifications-heading">Notifications</h2>
+      <h2 class="app-dr2-dashboard-notifications__heading" id="dashboard-notifications-heading">{{ dashboardSectionHeading or "Notifications" }}</h2>
 
       <form method="get" action="{{ dashboardListPath }}" class="app-dr2-dashboard-search">
         {% if activeTab and activeTab != "in-progress" %}
@@ -208,12 +189,37 @@
                 classes: "app-dr2-dashboard-filters__select",
                 items: statusFilterItems
               }) }}
+
+              {{ govukCheckboxes({
+                idPrefix: "dashboard-filter-needs-action",
+                name: "needsAction",
+                classes: "govuk-checkboxes--small",
+                fieldset: {
+                  legend: {
+                    text: "Needs action",
+                    classes: "govuk-visually-hidden"
+                  }
+                },
+                items: [
+                  {
+                    value: "1",
+                    text: "Only show notifications that need action",
+                    checked: needsActionFilter
+                  }
+                ]
+              }) }}
+
+              {{ govukButton({
+                text: "Apply filters",
+                classes: "govuk-!-margin-bottom-0"
+              }) }}
             </div>
           </div>
         </details>
 
       </form>
 
+      {% if not filtersActive %}
       <div class="govuk-tabs app-dr2-dashboard-tabs">
         <ul class="govuk-tabs__list" role="tablist">
           {% for tabItem in tabItems %}
@@ -225,10 +231,24 @@
           {% endfor %}
         </ul>
       </div>
+      {% endif %}
 
       <h3 class="app-dr2-dashboard-notifications__subheading{% if notificationSectionDescription %} app-dr2-dashboard-notifications__subheading--with-description{% endif %}">{{ notificationSectionHeading }}</h3>
       {% if notificationSectionDescription %}
         <p class="app-dr2-dashboard-notifications__description">{{ notificationSectionDescription }}</p>
+      {% endif %}
+
+      {% if filtersActive and not search %}
+        <p class="govuk-body govuk-!-margin-bottom-4" role="status">
+          {% if filterResultCount == 0 %}
+            No notifications match your filters.
+          {% elif filterResultCount == 1 %}
+            1 notification matches your filters.
+          {% else %}
+            {{ filterResultCount }} notifications match your filters.
+          {% endif %}
+          <a class="govuk-link" href="{{ clearFiltersHref }}">Clear filters</a>
+        </p>
       {% endif %}
 
       <div class="app-dr2-dashboard-notification-list">
